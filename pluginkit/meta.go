@@ -439,22 +439,6 @@ func (m Meta) UsageForModels(models ...string) (map[string]UsageFieldSchema, []U
 	return m.UsageSchema, m.UsageExamples
 }
 
-// RequestParametersForModels returns the request metadata for the first
-// candidate a profile declares, or the plugin defaults when none match.
-func (m Meta) RequestParametersForModels(models ...string) []RequestParameter {
-	for _, model := range models {
-		folded := asciiFold(model)
-		for _, profile := range m.RequestProfiles {
-			for _, declared := range profile.Models {
-				if asciiFold(declared) == folded {
-					return profile.Parameters
-				}
-			}
-		}
-	}
-	return m.RequestParameters
-}
-
 // ProtocolSupports reports whether the named protocol claim includes mode.
 func (m Meta) ProtocolSupports(protocol, mode string) bool {
 	for _, claim := range m.Protocols {
