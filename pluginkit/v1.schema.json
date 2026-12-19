@@ -125,6 +125,10 @@
       },
       "description": "Upstream kinds the driver addresses. vendor is implied; new_api makes the plugin bindable to type-60 New API channels."
     },
+    "earlyNativeError": {
+      "type": "boolean",
+      "description": "Task part only. When true, TokenAuth 401/403 failures on this plugin's uniquely owned native task routes call native.error for a plain JSON object body while the host keeps the HTTP status; requires native.error. Default false keeps new_api_error."
+    },
     "protocols": {
       "type": "array",
       "uniqueItems": true,
@@ -1024,6 +1028,80 @@
       }
     },
     "route": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/taskRoute"
+        },
+        {
+          "$ref": "#/$defs/readRoute"
+        }
+      ]
+    },
+    "readRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "path",
+        "type",
+        "source",
+        "render"
+      ],
+      "properties": {
+        "method": {
+          "const": "GET"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "type": {
+          "const": "read"
+        },
+        "source": {
+          "enum": [
+            "models",
+            "upstream"
+          ]
+        },
+        "render": {
+          "type": "string",
+          "minLength": 1
+        },
+        "build": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matchParam": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path parameter matched to a plain top-level string of the same name in channelConfig."
+        },
+        "authHeader": {
+          "const": "api-key"
+        }
+      },
+      "if": {
+        "properties": {
+          "source": {
+            "const": "upstream"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "build"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "build"
+          ]
+        }
+      }
+    },
+    "taskRoute": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -1062,6 +1140,12 @@
         "retainResult": {
           "type": "boolean"
         },
+        "missing": {
+          "const": "collect"
+        },
+        "upstreamError": {
+          "const": "structured"
+        },
         "decode": {
           "type": "string"
         },
@@ -1099,6 +1183,13 @@
               {
                 "not": {
                   "required": [
+                    "action"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
                     "models"
                   ]
                 }
@@ -1107,6 +1198,74 @@
                 "not": {
                   "required": [
                     "retainResult"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "missing"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "upstreamError"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "submit"
+              }
+            }
+          },
+          "then": {
+            "allOf": [
+              {
+                "not": {
+                  "required": [
+                    "missing"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "taskIdParam"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "dynamic"
+              }
+            }
+          },
+          "then": {
+            "allOf": [
+              {
+                "not": {
+                  "required": [
+                    "upstreamError"
+                  ]
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "taskIdParam"
                   ]
                 }
               }

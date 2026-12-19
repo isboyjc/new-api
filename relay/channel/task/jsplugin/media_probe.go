@@ -68,7 +68,7 @@ func (a *TaskAdaptor) probeDeclaredMedia(ctx context.Context, hookContext map[st
 	var group sync.WaitGroup
 	probed := make(map[string]any, len(requests))
 	for _, request := range requests {
-		if !taskArtifactKeyPattern.MatchString(request.Key) {
+		if !pluginruntime.ValidArtifactKey(request.Key) {
 			logger.LogWarn(ctx, fmt.Sprintf("task_plugin subsystem=media_probe event=invalid_key plugin=%q", a.plugin.Meta.Key))
 			continue
 		}

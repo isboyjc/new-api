@@ -97,6 +97,7 @@ type Meta struct {
 	FetchMode            string                      `json:"fetchMode"`
 	AllowedHosts         []string                    `json:"allowedHosts"`
 	Upstreams            []string                    `json:"upstreams,omitempty"`
+	EarlyNativeError     bool                        `json:"earlyNativeError,omitempty"`
 	Routes               []Route                     `json:"routes"`
 	Protocols            []ProtocolClaim             `json:"protocols"`
 	UsageSchema          map[string]UsageFieldSchema `json:"usageSchema,omitempty"`
@@ -560,6 +561,10 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 		}
 		object, _ := value.(map[string]any)
 		for _, field := range taskOnlyMetaFields {
+			if field == "routes" && meta.HasProviderPart() && len(meta.Routes) > 0 &&
+				!slices.ContainsFunc(meta.Routes, func(r Route) bool { return r.Type != RouteTypeRead }) {
+				continue
+			}
 			if _, present := object[field]; present {
 				return nil, fmt.Errorf("plugin %s meta %s belongs to the task part; export buildSubmitRequest or remove it", meta.Key, field)
 			}
@@ -629,7 +634,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 		return nil, fmt.Errorf("plugin %s must export listArtifacts and buildContentRequest together", meta.Key)
 	}
 	for _, route := range meta.Routes {
-		for kind, member := range map[string]string{"decode": route.Decode, "render": route.Render} {
+		for kind, member := range map[string]string{"decode": route.Decode, "build": route.Build, "render": route.Render} {
 			if member == "" {
 				continue
 			}
@@ -640,6 +645,21 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 			if !has {
 				return nil, fmt.Errorf("plugin %s route %s %s references missing native %s %q", meta.Key, route.Method, route.Path, kind, member)
 			}
+		}
+	}
+	requiresError := ""
+	if meta.EarlyNativeError {
+		requiresError = "earlyNativeError"
+	} else if slices.ContainsFunc(meta.Routes, func(r Route) bool { return r.UpstreamError == RouteUpstreamErrorStructured }) {
+		requiresError = "upstreamError"
+	}
+	if requiresError != "" {
+		has, hasErr := engine.HasCallablePath(context.Background(), "native", "error")
+		if hasErr != nil {
+			return nil, hasErr
+		}
+		if !has {
+			return nil, fmt.Errorf("plugin %s meta %s requires native.error", meta.Key, requiresError)
 		}
 	}
 	for _, claim := range meta.Protocols {
@@ -771,8 +791,8 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 	return &LoadedPlugin{Meta: meta, Engine: engine}, nil
 }
 
-// taskOnlyMetaFields are the manifest fields only a task part reads.
-var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "requestParameters", "requestProfiles", "auth", "channelTypes", "upstreams"}
+// A provider without a task part may declare routes only for reads.
+var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "requestParameters", "requestProfiles", "auth", "channelTypes", "upstreams", "earlyNativeError"}
 
 // ProviderHooks are the optional credential, relay and channel exports of a
 // plugin.
@@ -941,7 +961,7 @@ func (e *UnknownMetaFieldError) Error() string {
 // v1.schema.json.
 var metaFields = []string{
 	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
-	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
+	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams", "earlyNativeError",
 	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "requestParameters", "requestProfiles", "auth", "relay", "configSchema", "optional",
 	"scope", "samples", "channelConfig", "keyHint",
 }
@@ -1062,6 +1082,11 @@ func decodeMeta(value any) (Meta, error) {
 	meta.Upstreams, err = strictStringSlice(object, "upstreams")
 	if err != nil {
 		return Meta{}, err
+	}
+	if value, exists := object["earlyNativeError"]; exists {
+		if meta.EarlyNativeError, ok = value.(bool); !ok {
+			return Meta{}, fmt.Errorf("plugin meta earlyNativeError must be a boolean")
+		}
 	}
 	meta.Routes, err = decodeRoutes(object["routes"])
 	if err != nil {
@@ -1337,6 +1362,13 @@ func normalizeV1Meta(meta *Meta) error {
 		if err := validateRoute(&meta.Routes[index]); err != nil {
 			return err
 		}
+		if name := meta.Routes[index].MatchParam; name != "" {
+			if meta.ChannelConfig == nil || meta.ChannelConfig.root.Properties == nil || !slices.ContainsFunc(*meta.ChannelConfig.root.Properties, func(property configProperty) bool {
+				return property.name == name && property.field.Type == "string" && property.field.Format == ""
+			}) {
+				return fmt.Errorf("read route matchParam %q needs a plain string field in channelConfig", name)
+			}
+		}
 		for _, model := range meta.Routes[index].Models {
 			if _, exists := models[model]; !exists {
 				return fmt.Errorf("plugin route %s %s model %q is not declared in plugin meta models", meta.Routes[index].Method, meta.Routes[index].Path, model)
@@ -1438,7 +1470,7 @@ func normalizeV1Meta(meta *Meta) error {
 			return fmt.Errorf("plugin meta usageProfiles[%d]: %w", index, err)
 		}
 	}
-	if err := validateRequestParameterMeta(&meta); err != nil {
+	if err := validateRequestParameterMeta(meta); err != nil {
 		return err
 	}
 	for index, off := range meta.RelayDefaultOff {
@@ -1891,9 +1923,21 @@ func decodeRoutes(value any) ([]Route, error) {
 		if _, exists := object["renderer"]; exists {
 			return nil, fmt.Errorf("plugin meta route %d field renderer is no longer supported", index)
 		}
+		read := object["type"] == "read"
 		for key := range object {
 			switch key {
-			case "method", "path", "type", "action", "decode", "render", "taskIdParam", "models", "retainResult":
+			case "method", "path", "type", "render":
+			case "action", "decode", "taskIdParam", "models", "retainResult", "missing", "upstreamError":
+				if read {
+					return nil, fmt.Errorf("read route %d must not declare %s", index, key)
+				}
+			case "source", "build", "matchParam", "authHeader":
+				if !read {
+					return nil, fmt.Errorf("plugin meta route %d field %s requires a read route", index, key)
+				}
+				if text, ok := object[key].(string); !ok || text == "" {
+					return nil, fmt.Errorf("read route %d field %s must be a non-empty string", index, key)
+				}
 			default:
 				return nil, fmt.Errorf("plugin meta route %d has unknown field %q", index, key)
 			}
@@ -1911,6 +1955,12 @@ func decodeRoutes(value any) ([]Route, error) {
 			return nil, err
 		}
 		route.Type = RouteType(routeType)
+		if read {
+			route.Source, _ = object["source"].(string)
+			route.Build, _ = object["build"].(string)
+			route.MatchParam, _ = object["matchParam"].(string)
+			route.AuthHeader, _ = object["authHeader"].(string)
+		}
 		if route.Action, err = stringMetaField(object, "action"); err != nil {
 			return nil, err
 		}
@@ -1937,6 +1987,20 @@ func decodeRoutes(value any) ([]Route, error) {
 				return nil, fmt.Errorf("plugin meta route %d retainResult must be a boolean", index)
 			}
 			route.RetainResult = &retain
+		}
+		if value, exists := object["missing"]; exists {
+			text, ok := value.(string)
+			if !ok || text != RouteMissingCollect {
+				return nil, fmt.Errorf("plugin meta route %d missing must be %q", index, RouteMissingCollect)
+			}
+			route.Missing = text
+		}
+		if value, exists := object["upstreamError"]; exists {
+			text, ok := value.(string)
+			if !ok || text != RouteUpstreamErrorStructured {
+				return nil, fmt.Errorf("plugin meta route %d upstreamError must be %q", index, RouteUpstreamErrorStructured)
+			}
+			route.UpstreamError = text
 		}
 		routes = append(routes, route)
 	}
