@@ -78,6 +78,7 @@ var accessTokenExemptRoutes = []string{
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
 // channelPermissionRoutes.
 var accessTokenHelperRoutes = map[string]authz.Permission{
+	"GET /api/channel/analysis":    authz.ChannelRead,
 	"GET /api/task_plugin_options": authz.TaskPluginBind,
 	"GET /api/audit":               authz.AuditRead,
 }
@@ -177,6 +178,72 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 			engine.ServeHTTP(recorder, req)
 			assert.Equal(t, tc.want, recorder.Code)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+		})
+	}
+}
+
+func TestChannelAnalysisRequiresChannelAndLogAccess(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.UserSession{}, &model.AuditLog{}, &model.Channel{}, &model.Model{}, &model.Log{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.Option{}))
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	err := authz.Init(model.DB)
+	common.IsMasterNode = wasMaster
+	require.NoError(t, err)
+	engine := gin.New()
+	SetApiRouter(engine)
+	for _, tc := range []struct {
+		name   string
+		scopes []string
+		role   int
+		want   int
+	}{
+		{"guest", nil, 0, http.StatusUnauthorized},
+		{"member", []string{"channel:read", "log:read"}, common.RoleCommonUser, http.StatusForbidden},
+		{"channel-only", []string{"channel:read"}, common.RoleAdminUser, http.StatusForbidden},
+		{"log-only", []string{"log:read"}, common.RoleAdminUser, http.StatusForbidden},
+		{"both-scopes", []string{"channel:read", "log:read"}, common.RoleAdminUser, http.StatusOK},
+		{"admin-session", nil, common.RoleAdminUser, http.StatusOK},
+		{"denied-admin-session", nil, common.RoleAdminUser, http.StatusForbidden},
+		{"legacy-admin", nil, common.RoleAdminUser, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/channel/analysis?start_timestamp=100&end_timestamp=109", nil)
+			if tc.role != 0 {
+				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
+				require.NoError(t, model.DB.Create(&user).Error)
+				var raw string
+				switch tc.name {
+				case "admin-session", "denied-admin-session":
+					if tc.name == "denied-admin-session" {
+						require.NoError(t, authz.SetUserPermissions(user.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionRead: false}}))
+					}
+					session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "channel-analysis-test")
+					require.NoError(t, err)
+					raw = session.AccessToken
+				case "legacy-admin":
+					require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
+					raw = "legacy-channel-analysis-test"
+					require.NoError(t, model.DB.Model(&user).Update("access_token", raw).Error)
+				default:
+					suffix, err := common.GenerateRandomCharsKey(43)
+					require.NoError(t, err)
+					raw = model.AccessTokenPrefix + suffix
+					token := model.UserAccessToken{Name: tc.name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+					require.NoError(t, token.SetScopes(tc.scopes))
+					require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+				}
+				req.Header.Set("Authorization", "Bearer "+raw)
+			}
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, req)
+			assert.Equal(t, tc.want, response.Code, response.Body.String())
+			if tc.want == http.StatusOK {
+				assert.Contains(t, response.Body.String(), `"success":true`)
+			}
+			if tc.name == "legacy-admin" {
+				assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
+			}
 		})
 	}
 }

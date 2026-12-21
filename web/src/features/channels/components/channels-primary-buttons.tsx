@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import { getRouteApi } from '@tanstack/react-router'
+import { getRouteApi, Link } from '@tanstack/react-router'
 import {
   Plus,
   MoreHorizontal,
@@ -29,12 +29,13 @@ import {
   ListChecks,
   RefreshCw,
   ArrowUpFromLine,
+  ChartNoAxesCombined,
 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -75,6 +76,9 @@ const route = getRouteApi('/_authenticated/channels/')
 export function ChannelsPrimaryButtons() {
   const { t } = useTranslation()
   const navigate = route.useNavigate()
+  const focused = Boolean(
+    route.useSearch({ select: (search) => search.channelId })
+  )
   const {
     setOpen,
     setCurrentRow,
@@ -141,7 +145,8 @@ export function ChannelsPrimaryButtons() {
             <Switch
               id='tag-mode'
               size='sm'
-              checked={enableTagMode}
+              checked={!focused && enableTagMode}
+              disabled={focused}
               onCheckedChange={handleTagModeToggle}
             />
           </div>
@@ -158,6 +163,16 @@ export function ChannelsPrimaryButtons() {
             })
           }}
         />
+
+        {hasPermission(currentUser, 'channel', 'read') && (
+          <Link
+            to='/channels/analysis'
+            className={buttonVariants({ variant: 'outline', size: 'sm' })}
+          >
+            <ChartNoAxesCombined data-icon='inline-start' />
+            {t('Channel analysis')}
+          </Link>
+        )}
 
         {/* Create Channel */}
         <Tooltip>
@@ -203,7 +218,8 @@ export function ChannelsPrimaryButtons() {
 
             <DropdownMenuCheckboxItem
               className='sm:hidden'
-              checked={enableTagMode}
+              checked={!focused && enableTagMode}
+              disabled={focused}
               onCheckedChange={handleTagModeToggle}
             >
               <Tags className='mr-2 h-4 w-4' />

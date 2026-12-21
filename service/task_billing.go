@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -78,9 +79,12 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	}
 	appendTaskLogInfo(task, other)
 	attachQuotaSaturation(c, info, other)
-	if len(info.RequestPluginSteps) > 0 {
-		other.SetAdmin("request_plugins", info.RequestPluginSteps)
+	AppendRelayLogAdminInfo(c, info, other)
+	outcome := perfmetrics.OutcomeSuccess
+	if task != nil && task.Status == model.TaskStatusFailure {
+		outcome = perfmetrics.OutcomeFailure
 	}
+	other.SetAdmin("attempt_outcome", outcome)
 	appendRequestPluginRecord(info, other)
 	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
 		ChannelId: info.ChannelId,

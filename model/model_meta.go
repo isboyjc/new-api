@@ -180,7 +180,7 @@ func GetConfiguredModelChannels() (map[string][]int, error) {
 	}
 	configured := make(map[string][]int)
 	for _, channel := range channels {
-		for _, name := range normalizeLookupValues(channel.GetModels()) {
+		for _, name := range channel.GetConfiguredModels() {
 			configured[name] = append(configured[name], channel.Id)
 		}
 	}

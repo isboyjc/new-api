@@ -25,7 +25,7 @@ import type {
   Row,
   ColumnDef,
 } from '@tanstack/react-table'
-import { Eye, EyeOff, RefreshCw } from 'lucide-react'
+import { Eye, EyeOff, RefreshCw, X } from 'lucide-react'
 import { useState, useMemo, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
@@ -105,7 +105,7 @@ function isDisabledChannelRow(channel: Channel) {
 export function ChannelsTable() {
   const { t } = useTranslation()
   const {
-    enableTagMode,
+    enableTagMode: preferTagMode,
     sorting,
     setSorting,
     batchMode,
@@ -114,6 +114,18 @@ export function ChannelsTable() {
     priorityActionContainer,
   } = useChannels()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const search = route.useSearch()
+  const navigate = route.useNavigate()
+  const channelId = search.channelId
+  const enableTagMode = preferTagMode && !channelId
+  const clearChannelId = () =>
+    void navigate({
+      search: (previous) => ({
+        ...previous,
+        channelId: undefined,
+        page: undefined,
+      }),
+    })
 
   const idSort = sorting[0]?.id === 'id'
 
@@ -127,8 +139,8 @@ export function ChannelsTable() {
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
-    navigate: route.useNavigate(),
+    search,
+    navigate,
     pagination: {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
@@ -140,7 +152,7 @@ export function ChannelsTable() {
         searchKey: 'status',
         type: 'array',
         deserialize: (value) => {
-          if (value !== undefined) return value
+          if (value !== undefined || channelId) return value
           const stored = localStorage.getItem(
             CHANNELS_STATUS_FILTER_STORAGE_KEY
           )
@@ -235,6 +247,7 @@ export function ChannelsTable() {
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: channelsQueryKeys.list({
+      channel_id: channelId,
       keyword: globalFilter,
       model: modelFilter,
       group:
@@ -259,6 +272,7 @@ export function ChannelsTable() {
       if (shouldSearch) {
         return requireServerSuccess(
           await searchChannels({
+            channel_id: channelId,
             keyword: globalFilter,
             model: modelFilter,
             group:
@@ -283,6 +297,7 @@ export function ChannelsTable() {
       } else {
         return requireServerSuccess(
           await getChannels({
+            channel_id: channelId,
             group:
               groupFilter.length > 0 && !groupFilter.includes('all')
                 ? groupFilter[0]
@@ -333,9 +348,11 @@ export function ChannelsTable() {
   const canReorder =
     sortField === 'priority' &&
     !enableTagMode &&
+    !channelId &&
     hasPermission(user, 'channel', 'write')
   const reorderActive = reorderEnabled && canReorder
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Leaving a reorderable view exits reorder mode.
     if (!canReorder) setReorderEnabled(false)
   }, [canReorder])
   const reorderScope = JSON.stringify([
@@ -521,6 +538,7 @@ export function ChannelsTable() {
         ref={drag.root}
         role='region'
         aria-label={t('Channels')}
+        // eslint-disable-next-line react-hooks/refs -- These handlers read drag refs during pointer events.
         {...drag.rootEvents}
         className='relative h-full min-h-0 data-[priority-dragging=true]:select-none data-[priority-dragging=true]:[&_[data-sortable-id]]:pointer-events-none'
       >
@@ -551,8 +569,10 @@ export function ChannelsTable() {
             collapsibleOnMobile: true,
             searchPlaceholder: t('Filter by name, ID, or key...'),
             searchDebounceMs: 500,
+            hasAdditionalFilters: Boolean(channelId),
             onReset: () => {
               resetModelFilterInput()
+              if (channelId) clearChannelId()
             },
             additionalSearch: (
               <Input
@@ -587,6 +607,16 @@ export function ChannelsTable() {
             ],
             preActions: (
               <>
+                {channelId && (
+                  <Button
+                    variant='secondary'
+                    size='sm'
+                    onClick={clearChannelId}
+                  >
+                    <X data-icon='inline-start' />
+                    {t('Channel ID')} #{channelId}
+                  </Button>
+                )}
                 <Tooltip>
                   <TooltipTrigger
                     render={

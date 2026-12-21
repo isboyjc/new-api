@@ -49,6 +49,8 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 		controller.GetChannelKey,
 	)
 
+	handlePermissionRoute(channelRoute, http.MethodGet, "/analysis", authz.ChannelRead,
+		middleware.RequireAccessTokenScope("log:read"), controller.GetChannelAnalysis)
 	for _, route := range channelPermissionRoutes {
 		handlePermissionRoute(channelRoute, route.method, route.path, route.permission, route.handler)
 	}

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -16,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
@@ -144,6 +148,63 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 			assert.Contains(t, recorder.Body.String(), `"code":"model_not_found"`)
 		})
 	}
+}
+
+func TestChannelAnalysisSharesDatabaseWithRelay(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Model{}))
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-key"))
+	const url = "/api/channel/analysis?start_timestamp=100&end_timestamp=109"
+	type analysisRequestKey struct{}
+	reading, finished := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), analysisRequestKey{}, reading))
+	defer cancel()
+	require.NoError(t, model.DB.Callback().Row().After("gorm:row").Register("hold-analysis-reader", func(tx *gorm.DB) {
+		if started, ok := tx.Statement.Context.Value(analysisRequestKey{}).(chan struct{}); ok {
+			close(started)
+			<-tx.Statement.Context.Done()
+		}
+	}))
+	engine := gin.New()
+	engine.GET("/api/channel/analysis", controller.GetChannelAnalysis)
+	go func() {
+		defer close(finished)
+		engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, url, nil))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
+	select {
+	case <-reading:
+	case <-finished:
+		t.Fatal("analysis did not reach the log database")
+	}
+
+	busy := httptest.NewRecorder()
+	engine.ServeHTTP(busy, httptest.NewRequest(http.MethodGet, url, nil))
+	require.Equal(t, http.StatusTooManyRequests, busy.Code, busy.Body.String())
+
+	outcome := h.post(t, "/v1/chat/completions", relayTestBody)
+	require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+	assert.Contains(t, outcome.body, `"content":"hi"`)
+	assert.Positive(t, outcome.quota)
+	assert.Equal(t, outcome.quota, outcome.log.Quota)
+
+	cancel()
+	<-finished
+
+	deadline := httptest.NewRecorder()
+	deadlineCtx := context.WithValue(t.Context(), analysisRequestKey{}, make(chan struct{}))
+	engine.ServeHTTP(deadline, httptest.NewRequestWithContext(deadlineCtx, http.MethodGet, url, nil))
+	require.Equal(t, http.StatusUnprocessableEntity, deadline.Code, deadline.Body.String())
+	assert.Contains(t, deadline.Body.String(), "Channel analysis exceeded its query budget.")
+	assert.NotContains(t, deadline.Body.String(), `"rows"`)
+
+	available := httptest.NewRecorder()
+	engine.ServeHTTP(available, httptest.NewRequest(http.MethodGet, url, nil))
+	assert.Equal(t, http.StatusOK, available.Code, available.Body.String())
+	assert.Contains(t, available.Body.String(), `"success":true`)
 }
 
 func setupRelayRouterTestDB(t *testing.T) {

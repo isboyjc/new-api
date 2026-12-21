@@ -17,6 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState, type ComponentProps } from 'react'
@@ -62,6 +68,8 @@ function PaymentFixture(props: { values: PaymentValues }) {
       <div ref={setActions} />
       <PaymentSettingsSection
         defaultValues={props.values}
+        cardStoreConfig=''
+        cardStoreLegacyUrl=''
         waffoDefaultValues={{
           WaffoEnabled: false,
           WaffoApiKey: '',
@@ -99,13 +107,19 @@ async function openEpayTab(values: Partial<PaymentValues> = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () => <PaymentFixture values={{ ...defaults, ...values }} />,
+    }),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
   render(
     <QueryClientProvider client={client}>
-      <PaymentFixture values={{ ...defaults, ...values }} />
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
   const user = userEvent.setup()
-  await user.click(screen.getByRole('tab', { name: 'Epay' }))
+  await user.click(await screen.findByRole('tab', { name: 'Epay' }))
   return user
 }
 

@@ -419,6 +419,22 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	}
 }
 
+// RequireAccessTokenScope adds a scope requirement to a route that already
+// has a declared access token rule. Browser sessions keep their role checks.
+func RequireAccessTokenScope(scope string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !c.GetBool("use_access_token") ||
+			service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), scope) {
+			c.Next()
+			return
+		}
+		setAccessTokenAuditParam(c, "required_scope", scope)
+		setAccessTokenAuditParam(c, "failure_reason", "scope_denied")
+		abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED",
+			common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": scope}))
+	}
+}
+
 func WssAuth(c *gin.Context) {
 
 }

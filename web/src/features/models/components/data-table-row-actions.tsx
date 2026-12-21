@@ -17,21 +17,24 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
-import { Eye, EyeOff, Trash2 } from 'lucide-react'
+import { ChartNoAxesCombined, Eye, EyeOff, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import {
   DropdownMenuItem,
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
 import { useCanEditModelPricing } from '@/features/model-pricing/api'
+import { hasPermission } from '@/lib/admin-permissions'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { handleToggleModelStatus, isModelEnabled } from '../lib'
-import type { Model } from '../types'
+import type { Model, NameRule } from '../types'
 import { ModelDeleteDialog } from './dialogs/model-delete-dialog'
 import { useModels } from './models-provider'
 
@@ -42,6 +45,7 @@ interface DataTableRowActionsProps {
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const canPrice = useCanEditModelPricing()
+  const user = useAuthStore((state) => state.auth.user)
   const model = row.original
   const { setOpen, setCurrentRow } = useModels()
   const queryClient = useQueryClient()
@@ -86,6 +90,22 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         >
           <span className='truncate'>{t('Pricing')}</span>
         </Button>
+      )}
+
+      {hasPermission(user, 'channel', 'read') && (
+        <Link
+          to='/channels/analysis'
+          search={{
+            view: 'model',
+            model: model.model_name,
+            modelRule: model.name_rule as NameRule,
+          }}
+          className={buttonVariants({ variant: 'ghost', size: 'icon-sm' })}
+          aria-label={t('Channel analysis')}
+          title={t('Channel analysis')}
+        >
+          <ChartNoAxesCombined />
+        </Link>
       )}
 
       {model.id > 0 && (

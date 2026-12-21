@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   Box,
+  ChartNoAxesCombined,
   ClipboardList,
   CreditCard,
   FileText,
@@ -41,7 +42,9 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +54,9 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const canReadChannels = useAuthStore((s) =>
+    hasPermission(s.auth.user, 'channel', 'read')
+  )
 
   return {
     navGroups: [
@@ -143,6 +149,15 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/channels',
             icon: Radio,
           },
+          ...(canReadChannels
+            ? [
+                {
+                  title: t('Channel analysis'),
+                  url: '/channels/analysis',
+                  icon: ChartNoAxesCombined,
+                },
+              ]
+            : []),
           {
             title: t('Models'),
             url: '/models/metadata',

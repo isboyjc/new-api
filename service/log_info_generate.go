@@ -1,15 +1,19 @@
 package service
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -72,7 +76,11 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 		return
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
+	requested := common.GetContextKeyString(ctx, constant.ContextKeyOriginalModel)
 	if relayInfo != nil {
+		if relayInfo.OriginModelName != "" {
+			requested = relayInfo.OriginModelName
+		}
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)
 		}
@@ -86,6 +94,9 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 			other.SetAdmin("request_plugins", relayInfo.RequestPluginSteps)
 		}
 	}
+	if requested != "" {
+		other.SetAdmin("requested_model", requested)
+	}
 	if common.GetContextKeyBool(ctx, constant.ContextKeyChannelIsMultiKey) {
 		other.SetAdmin("is_multi_key", true)
 		other.SetAdmin("multi_key_index", common.GetContextKeyInt(ctx, constant.ContextKeyChannelMultiKeyIndex))
@@ -95,8 +106,38 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	}
 
 	AppendChannelAffinityAdminInfo(ctx, other)
-	if events := RequestPolicy(ctx).Events(); len(events) > 0 {
+	policy := RequestPolicy(ctx)
+	// Request-wide frt and use_time include earlier retries. Keep the current
+	// attempt's interval separately so those delays stay with the right channel.
+	if start := policy.attemptStartedAt; !start.IsZero() {
+		other.SetAdmin("attempt_start_ms", start.UnixMilli())
+		other.SetAdmin("attempt_end_ms", time.Now().UnixMilli())
+		if relayInfo != nil && relayInfo.IsStream && relayInfo.FirstResponseTime.After(start) {
+			other.SetAdmin("attempt_ttft_ms", relayInfo.FirstResponseTime.Sub(start).Milliseconds())
+		}
+	}
+	if events := policy.Events(); len(events) > 0 {
 		other.SetAdmin("request_policy", events)
+	}
+}
+
+func appendRelayAttemptOutcome(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError, other *model.LogOther) {
+	if info == nil {
+		return
+	}
+	var ctx context.Context
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	outcome := perfmetrics.ClassifyRelayOutcome(ctx, info, apiErr)
+	other.SetAdmin("attempt_outcome", outcome)
+	if outcome == perfmetrics.OutcomeIgnored {
+		stream := info.StreamStatus.OutcomeSnapshot()
+		if (ctx != nil && ctx.Err() == context.Canceled) || errors.Is(apiErr, context.Canceled) ||
+			stream.Response == relaycommon.ResponseOutcomeCancelled || stream.EndReason == relaycommon.StreamEndReasonPingFail ||
+			stream.EndReason == relaycommon.StreamEndReasonClientGone {
+			other.SetAdmin("attempt_cancelled", true)
+		}
 	}
 }
 
@@ -126,6 +167,7 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	}
 
 	AppendRelayLogAdminInfo(ctx, relayInfo, other)
+	appendRelayAttemptOutcome(ctx, relayInfo, nil, other)
 	AppendResponseModelLogInfo(relayInfo, other)
 	appendRequestPath(ctx, relayInfo, other)
 	appendRequestConversionChain(relayInfo, other)

@@ -96,6 +96,7 @@ function Page() {
 
 function CatalogPrice(props: { model: PricingModel }) {
   const columns = usePricingColumns({ tokenUnit: 'M' })
+  // eslint-disable-next-line react-hooks/incompatible-library -- The fixture renders real TanStack Table v8 cells.
   const table = useReactTable({
     data: [props.model],
     columns,
@@ -197,6 +198,41 @@ beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   i18n.addResourceBundle('fr', 'translation', fr.translation, true, true)
   i18n.addResourceBundle('zhCN', 'translation', zhCN.translation, true, true)
+})
+
+it('links model rows to analysis with their exact or suffix matching rule', async () => {
+  const suffix = { ...metadata, model_name: '-2026', name_rule: 3 }
+  const { router } = await renderList([channel, suffix])
+  for (const item of [channel, suffix]) {
+    const row = screen.getByRole('row', { name: new RegExp(item.model_name) })
+    const link = within(row).getByRole('link', { name: 'Channel analysis' })
+    const url = new URL(link.getAttribute('href') ?? '', 'http://localhost')
+    expect(url.pathname).toBe('/channels/analysis')
+    expect(router.options.parseSearch(url.search)).toEqual({
+      view: 'model',
+      model: item.model_name,
+      modelRule: item.name_rule,
+    })
+  }
+})
+
+it('reads the precise model from a return link and clears it from the toolbar', async () => {
+  const { get, router } = await renderList([channel], {
+    initialUrl: '/models/metadata?modelName=channel-only',
+  })
+  expect(get).toHaveBeenCalledWith(
+    '/api/models/search',
+    expect.objectContaining({
+      params: expect.objectContaining({
+        model_name: 'channel-only',
+        include_channel_models: true,
+      }),
+    })
+  )
+  await userEvent
+    .setup()
+    .click(screen.getByRole('button', { name: 'Clear filters: channel-only' }))
+  await waitFor(() => expect(router.state.location.search).toEqual({}))
 })
 
 afterEach(async () => {

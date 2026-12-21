@@ -109,7 +109,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				mainType = common.DatabaseTypeSQLite
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
-			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}))
+			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}, &model.Model{}))
 			if tc.kind == "sqlite" {
 				previousPath := common.SQLitePath
 				t.Cleanup(func() { common.SQLitePath = previousPath })
@@ -153,8 +153,46 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Contains(t, all[2]["other"], "admin_info")
 			assert.Equal(t, true, all[3]["success"])
 
+			t.Run("channel analysis across main and log databases", func(t *testing.T) {
+				require.NoError(t, mainDB.Model(&model.Channel{}).Where("name = ?", "primary").
+					Update("models", "gpt-a,gpt-b").Error)
+				require.NoError(t, mainDB.Create(&model.Channel{Name: "secondary", Models: "gpt-a", Status: common.ChannelStatusManuallyDisabled}).Error)
+				result := callLogHandler(t, GetChannelAnalysis, 3, common.RoleAdminUser, query+"&keyword=RIM&model_name=GPT-a")[0]
+				require.Equal(t, true, result["success"], result)
+				rows := result["data"].(map[string]any)["rows"].([]any)
+				require.Len(t, rows, 1)
+				channel := rows[0].(map[string]any)
+				assert.Equal(t, "primary", channel["name"])
+				assert.EqualValues(t, 1, channel["total"])
+				assert.NotContains(t, channel, "other")
+				result = callLogHandler(t, GetChannelAnalysis, 3, common.RoleAdminUser, query+"&view=model&model_name=gpt-a&model_rule=0")[0]
+				require.Equal(t, true, result["success"], result)
+				rows = result["data"].(map[string]any)["rows"].([]any)
+				require.Len(t, rows, 1)
+				children := rows[0].(map[string]any)["children"].([]any)
+				require.Len(t, children, 2)
+				secondary := children[1].(map[string]any)
+				assert.Equal(t, "secondary", secondary["name"])
+				assert.EqualValues(t, common.ChannelStatusManuallyDisabled, secondary["channel_status"])
+				assert.Nil(t, secondary["success_rate"])
+			})
+			t.Run("channel management locates a disabled channel by ID across tags and names", func(t *testing.T) {
+				require.NoError(t, mainDB.Model(&model.Channel{}).Where("name = ?", "primary").Update("tag", "shared").Error)
+				tag := "shared"
+				target := model.Channel{Name: "primary", Tag: &tag, Status: common.ChannelStatusManuallyDisabled}
+				require.NoError(t, mainDB.Create(&target).Error)
+				filters := fmt.Sprintf("channel_id=%d&tag_mode=true&keyword=primary", target.Id)
+				for _, handler := range []gin.HandlerFunc{GetAllChannels, SearchChannels} {
+					result := callLogHandler(t, handler, 3, common.RoleAdminUser, filters)[0]
+					require.Equal(t, true, result["success"], result)
+					data := result["data"].(map[string]any)
+					require.EqualValues(t, 1, data["total"])
+					row := data["items"].([]any)[0].(map[string]any)
+					assert.EqualValues(t, target.Id, row["id"])
+					assert.Empty(t, row["key"])
+				}
+			})
 			t.Run("usage statistics", verifyLogStatsUserScope)
-
 			t.Run("database outage", func(t *testing.T) {
 				verifyDatabaseOutageResponses(t, query)
 			})

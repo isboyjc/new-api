@@ -580,6 +580,22 @@ export function parseTaskResult() { return {}; }
 				}
 				assert.Zero(t, byName["square-bare"].Id)
 				assert.Zero(t, byName["square-hidden-child"].Id)
+				t.Run("locate a concrete configured model by exact name before pagination", func(t *testing.T) {
+					var result struct {
+						Success bool
+						Data    struct {
+							Items []model.Model
+							Total int
+						}
+					}
+					modelManagementRequest(t, SearchModelsMeta, "GET", "/api/models/search?include_channel_models=true&model_name=square-disabled&page_size=1", nil, &result)
+					require.True(t, result.Success)
+					require.Equal(t, 1, result.Data.Total)
+					require.Len(t, result.Data.Items, 1)
+					assert.Zero(t, result.Data.Items[0].Id)
+					assert.Equal(t, "square-disabled", result.Data.Items[0].ModelName)
+					assert.Equal(t, 1, result.Data.Items[0].ConfiguredChannelCount)
+				})
 				t.Run("filter_square_state_before_pagination", func(t *testing.T) {
 					type filteredResponse struct {
 						Success bool

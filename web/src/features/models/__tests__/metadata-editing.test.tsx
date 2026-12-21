@@ -17,6 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import {
   render,
@@ -59,17 +66,31 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-function renderModelActions(currentModel: Model = model, role = 100) {
+async function renderModelActions(currentModel: Model = model, role = 100) {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
-  render(
-    <QueryClientProvider client={client}>
+  const root = createRootRoute()
+  const actions = createRoute({
+    getParentRoute: () => root,
+    path: '/',
+    component: () => (
       <ModelsProvider>
         <DataTableRowActions row={{ original: currentModel } as Row<Model>} />
         <ModelsDialogs />
       </ModelsProvider>
+    ),
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([actions]),
+    history: createMemoryHistory(),
+  })
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  await router.load()
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
   return client
@@ -107,9 +128,11 @@ describe('model pricing entry', () => {
       storedPrice = 0
       return { data: { success: true } }
     })
-    const client = renderModelActions(channelModel)
+    const client = await renderModelActions(channelModel)
     const user = userEvent.setup()
-    expect(screen.getByRole('button', { name: 'Add metadata' })).toBeVisible()
+    expect(
+      await screen.findByRole('button', { name: 'Add metadata' })
+    ).toBeVisible()
     expect(
       screen.queryByRole('button', { name: 'Open menu' })
     ).not.toBeInTheDocument()
@@ -179,7 +202,7 @@ describe('model pricing entry', () => {
       }
       return { data: { success: true, data: { items: [] } } }
     })
-    const client = renderModelActions()
+    const client = await renderModelActions()
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Pricing' }))
     expect(screen.getByRole('tab', { name: 'Pricing' })).toHaveAttribute(
@@ -223,14 +246,17 @@ describe('model pricing entry', () => {
     client.clear()
   })
 
-  it('does not expose a pricing shortcut to an ordinary administrator', () => {
+  it('hides pricing and analysis actions from an administrator without the required permissions', async () => {
     vi.spyOn(api, 'get').mockResolvedValue({
       data: { success: true, data: { items: [] } },
     })
-    const client = renderModelActions(model, 10)
+    const client = await renderModelActions(model, 10)
     expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible()
     expect(
       screen.queryByRole('button', { name: 'Pricing' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('link', { name: 'Channel analysis' })
     ).not.toBeInTheDocument()
     client.clear()
   })
@@ -266,7 +292,7 @@ describe('model pricing entry', () => {
       }
       return { data: { success: true, data: { items: [] } } }
     })
-    const client = renderModelActions(matchedModel)
+    const client = await renderModelActions(matchedModel)
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Pricing' }))
     await user.click(

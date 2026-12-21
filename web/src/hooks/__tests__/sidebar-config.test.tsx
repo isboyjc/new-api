@@ -66,7 +66,12 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-function sidebarFor(admin?: object, user?: object, canConfigure = true) {
+function sidebarFor(
+  admin?: object,
+  user?: object,
+  canConfigure = true,
+  role: number = ROLE.USER
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -76,7 +81,7 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   useAuthStore.getState().auth.setUser({
     id: 1,
     username: 'alice',
-    role: 1,
+    role,
     permissions: { sidebar_settings: canConfigure },
     sidebar_modules: user ? JSON.stringify(user) : '',
   })
@@ -93,6 +98,36 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   )
   return result
 }
+
+describe('channel analysis sidebar entry', () => {
+  it('places analysis immediately after Channels for an authorized admin', () => {
+    const { result } = sidebarFor(undefined, undefined, true, ROLE.SUPER_ADMIN)
+    const items =
+      result.current.find((group) => group.id === 'admin')?.items ?? []
+    const index = items.findIndex((item) => item.title === 'Channels')
+    expect(items[index + 1]).toMatchObject({
+      title: 'Channel analysis',
+      url: '/channels/analysis',
+    })
+  })
+  it.each([
+    [ROLE.ADMIN, true],
+    [ROLE.SUPER_ADMIN, false],
+  ])(
+    'hides analysis without read permission or with Channels hidden (role %i, visible %s)',
+    (role, channel) => {
+      const { result } = sidebarFor(
+        { admin: { channel } },
+        undefined,
+        true,
+        role
+      )
+      expect(
+        result.current.flatMap((group) => group.items.map((item) => item.title))
+      ).not.toContain('Channel analysis')
+    }
+  )
+})
 
 describe('personal sidebar visibility', () => {
   it('old configurations show the redemption top-up entry and keep API Keys', () => {

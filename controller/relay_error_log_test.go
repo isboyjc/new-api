@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -96,4 +98,18 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	for _, key := range []string{"channel_id", "channel_name", "channel_type"} {
 		assert.NotContains(t, userOther, key)
 	}
+
+	t.Run("a cancelled request before the first response is not a channel failure", func(t *testing.T) {
+		require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Model{}))
+		cancelled := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, http.StatusBadGateway)
+		processChannelError(ctx, channelSnapshot, cancelled, nil)
+		rows, err := perfmetrics.QueryChannelAnalysis(t.Context(), perfmetrics.ChannelAnalysisQuery{
+			LogFilter: model.LogFilter{Channel: 101, StartTimestamp: stored.CreatedAt - 60, EndTimestamp: common.GetTimestamp()},
+			ReadUntil: common.GetTimestamp(),
+		})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, 1, rows[0].Cancelled)
+		assert.Equal(t, 1, rows[0].Failure)
+	})
 }

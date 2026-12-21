@@ -17,8 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import {
+  ChartNoAxesCombined,
   MoreHorizontal,
   Boxes,
   Pencil,
@@ -38,7 +40,7 @@ import { useContext, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -168,6 +170,26 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
+      {layout === 'card' && hasPermission(currentUser, 'channel', 'read') && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Link
+                to='/channels/analysis'
+                search={{ channel: channel.id }}
+                className={buttonVariants({
+                  variant: 'ghost',
+                  size: 'icon-sm',
+                })}
+                aria-label={t('Channel analysis')}
+              />
+            }
+          >
+            <ChartNoAxesCombined />
+          </TooltipTrigger>
+          <TooltipContent>{t('Channel analysis')}</TooltipContent>
+        </Tooltip>
+      )}
       {layout !== 'card' && (
         <Tooltip>
           <TooltipTrigger

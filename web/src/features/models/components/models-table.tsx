@@ -18,11 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
+import { X } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
+import { Button } from '@/components/ui/button'
 import { useModelPricing } from '@/features/model-pricing/api'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
@@ -45,6 +47,17 @@ export function ModelsTable() {
   const { t } = useTranslation()
   const { selectedVendor } = useModels()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const search = route.useSearch()
+  const navigate = route.useNavigate()
+  const modelName = search.modelName
+  const clearModelName = () =>
+    void navigate({
+      search: (previous) => ({
+        ...previous,
+        modelName: undefined,
+        page: undefined,
+      }),
+    })
 
   // URL state management
   const {
@@ -56,8 +69,8 @@ export function ModelsTable() {
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
-    navigate: route.useNavigate(),
+    search,
+    navigate,
     pagination: {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
@@ -122,6 +135,7 @@ export function ModelsTable() {
 
   // Use search API whenever any filter is active so status/sync are applied server-side
   const shouldSearch = Boolean(
+    modelName ||
     globalFilter?.trim() ||
     activeVendorFilter ||
     statusFilterValue ||
@@ -134,6 +148,7 @@ export function ModelsTable() {
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
     queryKey: modelsQueryKeys.list({
       include_channel_models: true,
+      model_name: modelName,
       keyword: globalFilter,
       vendor: activeVendorFilter,
       status: statusFilterValue,
@@ -147,6 +162,7 @@ export function ModelsTable() {
         return requireServerSuccess(
           await searchModels({
             include_channel_models: true,
+            model_name: modelName,
             keyword: globalFilter,
             vendor: activeVendorFilter,
             status: statusFilterValue,
@@ -256,6 +272,21 @@ export function ModelsTable() {
       toolbarProps={{
         searchPlaceholder: t('Filter by model name...'),
         searchDebounceMs: 500,
+        hasAdditionalFilters: Boolean(modelName),
+        onReset: modelName ? clearModelName : undefined,
+        preActions: modelName && (
+          <Button
+            variant='secondary'
+            size='sm'
+            className='max-w-48'
+            onClick={clearModelName}
+            aria-label={`${t('Clear filters')}: ${modelName}`}
+            title={modelName}
+          >
+            <X data-icon='inline-start' />
+            <span className='truncate'>{modelName}</span>
+          </Button>
+        ),
         filters: [
           {
             columnId: 'status',

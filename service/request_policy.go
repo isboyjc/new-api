@@ -42,6 +42,7 @@ type PolicyEvent struct {
 type RequestPolicyState struct {
 	FinalLogged       bool
 	StartedAt         time.Time
+	attemptStartedAt  time.Time
 	Attempts          int
 	SelectedGroup     string
 	SessionMode       string
@@ -89,6 +90,7 @@ func (s *RequestPolicyState) Events() []PolicyEvent {
 
 func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) {
 	s.Attempts++
+	s.attemptStartedAt = time.Now()
 	s.Successful = false
 	s.OutcomeRecorded = false
 	s.SelectedGroup = group

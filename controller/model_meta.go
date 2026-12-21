@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ func SearchModelsMeta(c *gin.Context) {
 }
 
 func listModelsMeta(c *gin.Context, keyword, vendor string) {
+	modelName := c.Query("model_name")
 	squareState := model.ModelSquareState(c.Query("square_state"))
 	switch squareState {
 	case "", model.ModelSquareVisible, model.ModelSquareUnavailable, model.ModelSquareHidden, model.ModelSquarePartial:
@@ -32,14 +34,13 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 	}
 
 	pageInfo := common.GetPageQuery(c)
-	if squareState != "" && (pageInfo.GetPage() < 1 || pageInfo.GetPageSize() < 1) {
+	filterCandidates := squareState != "" || modelName != ""
+	if filterCandidates && (pageInfo.GetPage() < 1 || pageInfo.GetPageSize() < 1) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid pagination"})
 		return
 	}
 	offset, limit := pageInfo.GetStartIdx(), pageInfo.GetPageSize()
-	if squareState != "" {
-		// Visibility depends on live channels and metadata rules. Filter the
-		// enriched candidate set before counting and paginating the results.
+	if filterCandidates {
 		offset, limit = 0, -1
 	}
 	search := model.SearchModels
@@ -51,24 +52,28 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		common.ApiError(c, err)
 		return
 	}
+	if modelName != "" {
+		modelsMeta = slices.DeleteFunc(modelsMeta, func(metadata *model.Model) bool {
+			return metadata.NameRule != model.NameRuleExact || metadata.ModelName != modelName
+		})
+	}
 	if err := enrichModels(modelsMeta); err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	if squareState != "" {
-		filtered := make([]*model.Model, 0, len(modelsMeta))
-		for _, metadata := range modelsMeta {
-			if metadata.SquareState == squareState {
-				filtered = append(filtered, metadata)
-			}
-		}
-		total = int64(len(filtered))
-		start := len(filtered)
-		if pageInfo.GetPage()-1 <= len(filtered)/pageInfo.GetPageSize() {
+		modelsMeta = slices.DeleteFunc(modelsMeta, func(metadata *model.Model) bool {
+			return metadata.SquareState != squareState
+		})
+	}
+	if filterCandidates {
+		total = int64(len(modelsMeta))
+		start := len(modelsMeta)
+		if pageInfo.GetPage()-1 <= len(modelsMeta)/pageInfo.GetPageSize() {
 			start = (pageInfo.GetPage() - 1) * pageInfo.GetPageSize()
 		}
-		end := min(start+pageInfo.GetPageSize(), len(filtered))
-		modelsMeta = filtered[start:end]
+		end := min(start+pageInfo.GetPageSize(), len(modelsMeta))
+		modelsMeta = modelsMeta[start:end]
 	}
 
 	vendorCounts, _ := model.GetVendorModelCounts()

@@ -31,6 +31,8 @@ import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { Channel } from '../../types'
 import { ChannelsProvider } from '../channels-provider'
@@ -80,19 +82,39 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  useAuthStore.getState().auth.reset()
   localStorage.clear()
   clients.splice(0).forEach((client) => client.clear())
   vi.restoreAllMocks()
 })
 
-async function renderChannelsPage(searchGate: () => Promise<void>) {
-  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+async function renderChannelsPage(
+  searchGate: () => Promise<void>,
+  initialEntry = '/channels/?filter=prod&group=%5B%22vip%22%5D&status=%5B%22enabled%22%5D&model=gpt-4o'
+) {
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
     if (url === '/api/channel/search') {
       await searchGate()
       return {
         data: {
           success: true,
           data: { items: [channel('prod')], total: 1, type_counts: {} },
+        },
+      }
+    }
+    if (url === '/api/channel') {
+      const params = config?.params as { channel_id?: number } | undefined
+      const targeted = params?.channel_id === 3
+      return {
+        data: {
+          success: true,
+          data: {
+            items: targeted
+              ? [{ ...channel('prod'), status: 2 }]
+              : [channel('prod')],
+            total: 1,
+            type_counts: {},
+          },
         },
       }
     }
@@ -113,8 +135,6 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
       </ChannelsProvider>
     ),
   })
-  const initialEntry =
-    '/channels/?filter=prod&group=%5B%22vip%22%5D&status=%5B%22enabled%22%5D&model=gpt-4o'
   const router = createRouter({
     routeTree: root.addChildren([auth.addChildren([channelsRoute])]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
@@ -130,6 +150,47 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
   expect((await screen.findAllByText('prod')).length).toBeGreaterThan(0)
   return get
 }
+
+it('links a readable channel card to analysis filtered by the channel ID', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'admin', role: ROLE.SUPER_ADMIN })
+  await renderChannelsPage(async () => {})
+  expect(
+    screen.getByRole('link', { name: 'Channel analysis' })
+  ).toHaveAttribute('href', '/channels/analysis?channel=3')
+})
+
+it('uses a return link to load a disabled channel despite saved status and tag filters', async () => {
+  localStorage.setItem('enable-tag-mode', 'true')
+  localStorage.setItem('channel-status-filter', 'enabled')
+  const get = await renderChannelsPage(async () => {}, '/channels/?channelId=3')
+  expect(get).toHaveBeenCalledWith(
+    '/api/channel',
+    expect.objectContaining({
+      params: expect.objectContaining({
+        channel_id: 3,
+        status: undefined,
+        tag_mode: false,
+      }),
+    })
+  )
+  await userEvent
+    .setup()
+    .click(screen.getByRole('button', { name: 'Channel ID #3' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/channel',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          channel_id: undefined,
+          status: 'enabled',
+          tag_mode: true,
+        }),
+      })
+    )
+  )
+})
 
 it('refetches the channel list with the current filters and marks Refresh busy while it runs', async () => {
   let gate = Promise.resolve()

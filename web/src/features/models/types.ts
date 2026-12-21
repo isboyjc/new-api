@@ -107,6 +107,7 @@ export interface GetModelsParams {
  * Search models parameters
  */
 export interface SearchModelsParams {
+  model_name?: string
   square_state?: ModelSquareState
   include_channel_models?: boolean
   keyword?: string

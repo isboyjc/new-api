@@ -319,6 +319,7 @@ export type ChannelSortBy =
 export type ChannelSortOrder = 'asc' | 'desc'
 
 export interface GetChannelsParams {
+  channel_id?: number
   p?: number
   page_size?: number
   status?: string // 'enabled', 'disabled', or empty for all
@@ -331,6 +332,7 @@ export interface GetChannelsParams {
 }
 
 export interface SearchChannelsParams {
+  channel_id?: number
   keyword?: string
   group?: string
   model?: string
