@@ -41,13 +41,17 @@ var channelAnalysisSlot = make(chan struct{}, 1)
 
 func GetChannelAnalysis(c *gin.Context) {
 	var params struct {
-		Start     int64  `form:"start_timestamp" binding:"required,gt=0"`
-		End       int64  `form:"end_timestamp" binding:"required,gtfield=Start"`
-		View      string `form:"view,default=channel" binding:"oneof=channel model"`
-		Channel   int    `form:"channel" binding:"min=0"`
-		Keyword   string `form:"keyword" binding:"max=128"`
-		Model     string `form:"model_name" binding:"max=255"`
-		ModelRule *int   `form:"model_rule" binding:"omitempty,oneof=0 1 2 3"`
+		Start            int64    `form:"start_timestamp" binding:"required,gt=0"`
+		End              int64    `form:"end_timestamp" binding:"required,gtfield=Start"`
+		View             string   `form:"view,default=channel" binding:"oneof=channel model"`
+		Channel          int      `form:"channel" binding:"min=0"`
+		Keyword          string   `form:"keyword" binding:"max=128"`
+		Model            string   `form:"model_name" binding:"max=255"`
+		ModelRule        *int     `form:"model_rule" binding:"omitempty,oneof=0 1 2 3"`
+		Details          bool     `form:"details"`
+		DetailModel      *string  `form:"detail_model" binding:"omitempty,max=255"`
+		SuccessRateBelow *float64 `form:"success_rate_below" binding:"omitempty,min=0,max=100"`
+		TTFTP95Above     *float64 `form:"ttft_p95_above" binding:"omitempty,gte=0"`
 	}
 	if err := c.ShouldBindQuery(&params); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -56,7 +60,10 @@ func GetChannelAnalysis(c *gin.Context) {
 	now := common.GetTimestamp()
 	params.End = min(params.End, now)
 	params.Model = strings.TrimSpace(params.Model)
-	if params.End <= params.Start || (params.ModelRule != nil && params.Model == "") {
+	byModel := params.View == "model"
+	if params.End <= params.Start || (params.ModelRule != nil && params.Model == "") ||
+		(params.DetailModel != nil && (!byModel || params.Model != "")) ||
+		(!byModel && (params.SuccessRateBelow != nil || params.TTFTP95Above != nil)) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -76,12 +83,17 @@ func GetChannelAnalysis(c *gin.Context) {
 	defer cancel()
 	readUntil := min(now, params.End+channelAnalysisLookaheadSeconds)
 	errorLogs, consumeLogs := constant.ErrorLogEnabled, common.LogConsumeEnabled
-	rows, err := perfmetrics.QueryChannelAnalysis(ctx, perfmetrics.ChannelAnalysisQuery{
+	if !errorLogs || !consumeLogs {
+		params.SuccessRateBelow = nil
+	}
+	rows, coverage, err := perfmetrics.QueryChannelAnalysis(ctx, perfmetrics.ChannelAnalysisQuery{
 		LogFilter: model.LogFilter{
 			StartTimestamp: params.Start, EndTimestamp: params.End,
 			Channel: params.Channel, ModelName: params.Model,
 		},
-		Keyword: strings.TrimSpace(params.Keyword), ModelRule: params.ModelRule, ByModel: params.View == "model",
+		Keyword: strings.TrimSpace(params.Keyword), ModelRule: params.ModelRule, ByModel: byModel,
+		Details: params.Details, DetailModel: params.DetailModel,
+		SuccessRateBelow: params.SuccessRateBelow, TTFTP95Above: params.TTFTP95Above,
 		ReadUntil: readUntil, ReportSuccessRate: errorLogs && consumeLogs,
 	})
 	switch {
@@ -98,6 +110,7 @@ func GetChannelAnalysis(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"rows": rows, "start_timestamp": params.Start, "end_timestamp": params.End,
 		"error_logs": errorLogs, "consume_logs": consumeLogs, "concurrency_observed_until": readUntil,
+		"coverage": coverage,
 	})
 }
 

@@ -52,6 +52,10 @@ const base: AnalysisRow = {
   client_errors: 0,
   cancelled: 0,
   interrupted: 0,
+  input_tokens: 450,
+  output_tokens: 165,
+  charged_quota: 500_000,
+  refunded_quota: 0,
   success_rate: 100,
   cache_hit_rate: null,
   input: [20, 30, 40],
@@ -305,7 +309,25 @@ function renderAnalysis(initialEntry = '/channels/analysis?channel=2') {
   return router
 }
 
-function analysisResponse(analysisRows: AnalysisRow[]) {
+const completeCoverage = {
+  available_from: 100,
+  aggregated_until: 161,
+  updated_at: 460,
+  covered_seconds: 61,
+  aggregated_seconds: 61,
+  missing_seconds: 0,
+  backfilling: false,
+  approximate: false,
+  grains: [] as number[],
+  aligned_start: undefined as number | undefined,
+  aligned_end: undefined as number | undefined,
+  concurrency_unavailable: false,
+}
+
+function analysisResponse(
+  analysisRows: AnalysisRow[],
+  coverage = completeCoverage
+) {
   return {
     data: {
       success: true,
@@ -316,10 +338,145 @@ function analysisResponse(analysisRows: AnalysisRow[]) {
         start_timestamp: 100,
         end_timestamp: 160,
         concurrency_observed_until: 460,
+        coverage,
       },
     },
   }
 }
+
+it('shows partial history coverage, update time, and aggregated usage columns', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(
+    analysisResponse(rows, {
+      ...completeCoverage,
+      covered_seconds: 30,
+      missing_seconds: 31,
+      backfilling: true,
+      approximate: true,
+    })
+  )
+  renderAnalysis('/channels/analysis')
+  expect(await screen.findByText(/Filling analysis history/)).toHaveTextContent(
+    'Data coverage: 49.18%'
+  )
+  expect(screen.getByText(/^Rollups updated/)).toBeVisible()
+  expect(
+    screen.getByText('Percentiles and peak concurrency may be approximate.')
+  ).toBeVisible()
+  for (const name of [
+    'Total input tokens',
+    'Total output tokens',
+    'Usage charges',
+    'Refund',
+  ]) {
+    expect(screen.getByRole('columnheader', { name })).toBeVisible()
+  }
+})
+
+it('loads only the expanded group using the overview time range', async () => {
+  const user = userEvent.setup()
+  const get = vi.spyOn(api, 'get').mockImplementation(async (_, config) => {
+    const channel = (config?.params as { channel?: number } | undefined)
+      ?.channel
+    if (channel === 2) return analysisResponse([rows[0]])
+    return analysisResponse([
+      { ...rows[0], children: undefined, has_children: true },
+      { ...rows[1], children: undefined, has_children: true },
+    ])
+  })
+  renderAnalysis('/channels/analysis')
+  const expand = await screen.findByRole('button', { name: 'Expand: West #2' })
+  expect(screen.queryByText('gpt-a')).toBeNull()
+  await user.click(expand)
+  expect(await screen.findByText('gpt-a')).toBeVisible()
+  expect(screen.queryByText('other')).toBeNull()
+  expect(get).toHaveBeenLastCalledWith(
+    '/api/channel/analysis',
+    expect.objectContaining({
+      params: expect.objectContaining({
+        details: true,
+        channel: 2,
+        start_timestamp: 100,
+        end_timestamp: 160,
+      }),
+    })
+  )
+})
+
+it('reports a coverage gap when loading group details covers less than the overview', async () => {
+  const user = userEvent.setup()
+  const overview = { ...rows[0], children: undefined, has_children: true }
+  vi.spyOn(api, 'get')
+    .mockResolvedValueOnce(analysisResponse([overview]))
+    .mockResolvedValueOnce(
+      analysisResponse([rows[0]], {
+        ...completeCoverage,
+        covered_seconds: 30,
+        missing_seconds: 31,
+      })
+    )
+  renderAnalysis('/channels/analysis')
+  await user.click(
+    await screen.findByRole('button', { name: 'Expand: West #2' })
+  )
+
+  expect(await screen.findByText('gpt-a')).toBeVisible()
+  const parent = screen.getByRole('row', { name: /West/ })
+  expect(within(parent).getByRole('status')).toHaveTextContent('49.18%')
+})
+
+it('uses server bucket boundaries when an edge is missing', async () => {
+  const user = userEvent.setup()
+  const coverage = {
+    ...completeCoverage,
+    grains: [3600],
+    missing_seconds: 60,
+    aligned_start: 100,
+    aligned_end: 3699,
+    concurrency_unavailable: true,
+  }
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValue(analysisResponse(rows, coverage))
+  const router = renderAnalysis('/channels/analysis?start=101&end=3699')
+  expect(await screen.findByText('Concurrency unavailable.')).toBeVisible()
+  await user.click(
+    screen.getByRole('button', { name: 'Align to rollup bounds' })
+  )
+  expect(router.state.location.search).toEqual({ start: 100, end: 3699 })
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/channel/analysis',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          start_timestamp: 100,
+          end_timestamp: 3699,
+        }),
+      })
+    )
+  )
+})
+
+it('keeps all filter controls in a shared wrapping row', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue(analysisResponse(metricRows))
+  renderAnalysis('/channels/analysis')
+  const filters = await screen.findByRole('form', { name: 'Filters' })
+
+  expect(filters).toHaveClass('flex', 'flex-wrap', 'items-center')
+  expect(filters).not.toHaveClass('flex-col')
+  expect(
+    within(filters).getByRole('textbox', { name: 'Channel name or ID' })
+  ).toBeVisible()
+  expect(
+    within(filters).getByRole('textbox', { name: 'Model name' })
+  ).toBeVisible()
+  for (const name of ['Success rate below (%)', 'P95 TTFT above (s)']) {
+    const input = within(filters).getByRole('spinbutton', { name })
+    const field = input.closest('[data-slot="input-group"]')
+    expect(field?.parentElement).toBe(filters)
+  }
+  expect(within(filters).getByRole('button', { name: 'Search' })).toBeVisible()
+  expect(within(filters).getByRole('button', { name: 'Reset' })).toBeVisible()
+})
 
 it('applies either metric threshold independently and excludes its boundary and missing samples', async () => {
   const user = userEvent.setup()
@@ -364,10 +521,13 @@ it('restores combined thresholds from a link and retains original model totals w
     { ...base, success_rate: 99, children: metricRows },
     { ...base, name: 'gpt-b', children: [metricRows[0]] },
   ]
-  vi.spyOn(api, 'get').mockImplementation(async (_, config) => {
-    const params = config?.params as { view?: string } | undefined
-    return analysisResponse(params?.view === 'model' ? modelRows : metricRows)
-  })
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce(analysisResponse(metricRows))
+    .mockResolvedValueOnce(
+      analysisResponse([{ ...modelRows[0], children: [metricRows[1]] }])
+    )
+    .mockResolvedValueOnce(analysisResponse(modelRows))
   const router = renderAnalysis(
     '/channels/analysis?successRateBelow=98&ttftP95Above=3.25'
   )
@@ -383,6 +543,16 @@ it('restores combined thresholds from a link and retains original model totals w
   expect(screen.queryByText('West')).toBeNull()
   expect(screen.queryByText('No stream')).toBeNull()
   expect(screen.queryByText('gpt-b')).toBeNull()
+  expect(get).toHaveBeenLastCalledWith(
+    '/api/channel/analysis',
+    expect.objectContaining({
+      params: expect.objectContaining({
+        view: 'model',
+        success_rate_below: 98,
+        ttft_p95_above: 3.25,
+      }),
+    })
+  )
   expect(
     screen.getByRole('spinbutton', { name: 'Success rate below (%)' })
   ).toHaveValue(98)

@@ -3,11 +3,14 @@ package router
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -15,10 +18,12 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -151,8 +156,13 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 }
 
 func TestChannelAnalysisSharesDatabaseWithRelay(t *testing.T) {
-	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.Model{}))
+	_, sqliteOptions, found := strings.Cut(common.SQLitePath, "?")
+	require.True(t, found)
+	setupRelayRouterDatabase(t, "local", t.TempDir()+"/gateway.db?"+sqliteOptions)
+	h := startRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.Model{}, &model.ChannelAnalysisWindow{}, &model.ChannelAnalysisAggregate{}, &model.ChannelAnalysisAttempt{}, &model.ChannelAnalysisProgress{}, &model.ChannelAnalysisBuild{},
+	))
 	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-key"))
 	const url = "/api/channel/analysis?start_timestamp=100&end_timestamp=109"
 	type analysisRequestKey struct{}
@@ -190,6 +200,11 @@ func TestChannelAnalysisSharesDatabaseWithRelay(t *testing.T) {
 	assert.Contains(t, outcome.body, `"content":"hi"`)
 	assert.Positive(t, outcome.quota)
 	assert.Equal(t, outcome.quota, outcome.log.Quota)
+	select {
+	case <-finished:
+		t.Fatal("relay did not finish while the analysis query was open")
+	default:
+	}
 
 	cancel()
 	<-finished
@@ -207,7 +222,184 @@ func TestChannelAnalysisSharesDatabaseWithRelay(t *testing.T) {
 	assert.Contains(t, available.Body.String(), `"success":true`)
 }
 
+func TestChannelAnalysisBackfillWithGatewayTraffic(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.Model{}, &model.ChannelAnalysisWindow{}, &model.ChannelAnalysisAggregate{}, &model.ChannelAnalysisAttempt{}, &model.ChannelAnalysisProgress{}, &model.ChannelAnalysisBuild{},
+	))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-key"))
+	start := time.Now().Add(-48 * time.Hour).Truncate(time.Hour).Unix()
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		CreatedAt: start + 10, Type: model.LogTypeConsume, ChannelId: channel.Id, ModelName: relayTestModel,
+		Quota: 10, PromptTokens: 20, CompletionTokens: 2,
+	}).Error)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	batchCommitted, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var backfillErr error
+	go func() {
+		defer close(finished)
+		backfillErr = perfmetrics.AdvanceChannelAnalysis(ctx, time.Unix(start+7800, 0), func(_, _ int) {
+			select {
+			case <-batchCommitted:
+				return
+			default:
+				close(batchCommitted)
+			}
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		})
+	}()
+	t.Cleanup(func() { <-finished })
+	select {
+	case <-batchCommitted:
+	case <-finished:
+		t.Fatalf("no analysis batch committed: %v", backfillErr)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for an analysis batch")
+	}
+
+	outcome := h.post(t, "/v1/chat/completions", relayTestBody)
+	require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+	assert.Contains(t, outcome.body, `"content":"hi"`)
+	assert.Positive(t, outcome.quota)
+	assert.Equal(t, outcome.quota, outcome.log.Quota)
+	assert.Equal(t, channel.Id, outcome.log.ChannelId)
+
+	close(resume)
+	<-finished
+	require.NoError(t, backfillErr)
+	require.NoError(t, perfmetrics.PrepareChannelAnalysisLogCleanup(t.Context(), start+3600, time.Now()))
+	deleted, err := model.DeleteOldLogBatch(t.Context(), start+3600, 100)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleted)
+	require.NoError(t, model.LOG_DB.First(&model.Log{}, outcome.log.Id).Error)
+
+	resp := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(resp)
+	c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/analysis?start_timestamp=%d&end_timestamp=%d&channel=%d", start, start+3599, channel.Id), nil)
+	controller.GetChannelAnalysis(c)
+	assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	assert.Contains(t, resp.Body.String(), `"total":1`)
+	assert.Contains(t, resp.Body.String(), `"charged_quota":10`)
+	assert.Contains(t, resp.Body.String(), `"missing_seconds":0`)
+}
+
+func TestChannelAnalysisBackfillDoesNotBlockPostgresGateway(t *testing.T) {
+	dsn := os.Getenv("AUDIT_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("AUDIT_POSTGRES_DSN is not configured")
+	}
+	parsed, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.True(t, net.ParseIP(parsed.Hostname()).IsLoopback())
+	admin, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := admin.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	database := fmt.Sprintf("newapi_relay_analysis_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE "+database).Error)
+	t.Cleanup(func() { require.NoError(t, admin.Exec("DROP DATABASE "+database).Error) })
+	parsed.Path = "/" + database
+
+	setupRelayRouterDatabase(t, parsed.String(), "")
+	h := startRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.Model{}, &model.ChannelAnalysisWindow{}, &model.ChannelAnalysisAggregate{}, &model.ChannelAnalysisAttempt{}, &model.ChannelAnalysisProgress{}, &model.ChannelAnalysisBuild{},
+	))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "upstream-key"))
+	start := time.Now().Add(-48 * time.Hour).Truncate(time.Hour).Unix()
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		CreatedAt: start + 10, Type: model.LogTypeConsume, ChannelId: channel.Id, ModelName: relayTestModel,
+		Quota: 10, PromptTokens: 20, CompletionTokens: 2,
+	}).Error)
+	baselineStart := time.Now()
+	baseline := h.post(t, "/v1/chat/completions", relayTestBody)
+	t.Logf("baseline local relay: %s", time.Since(baselineStart))
+	require.Equal(t, http.StatusOK, baseline.status, baseline.body)
+	require.Positive(t, baseline.quota)
+
+	type backfillKey struct{}
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), backfillKey{}, true), 10*time.Second)
+	reading, writing := make(chan struct{}), make(chan struct{})
+	resumeRead, resumeWrite := make(chan struct{}), make(chan struct{})
+	hold := func(tx *gorm.DB, table string, reached chan struct{}, resume <-chan struct{}) {
+		if tx.Statement.Context.Value(backfillKey{}) != true || tx.Statement.Table != table {
+			return
+		}
+		select {
+		case <-reached:
+			return
+		default:
+			close(reached)
+		}
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+	}
+	require.NoError(t, model.DB.Callback().Row().After("gorm:row").Register("hold-rollup-log-cursor", func(tx *gorm.DB) {
+		hold(tx, "logs", reading, resumeRead)
+	}))
+	require.NoError(t, model.DB.Callback().Create().After("gorm:create").Before("gorm:commit_or_rollback_transaction").
+		Register("hold-rollup-transaction", func(tx *gorm.DB) {
+			hold(tx, "channel_analysis_aggregates", writing, resumeWrite)
+		}))
+	finished := make(chan struct{})
+	var backfillErr error
+	go func() {
+		defer close(finished)
+		backfillErr = perfmetrics.AdvanceChannelAnalysis(ctx, time.Unix(start+7800, 0), nil)
+	}()
+	defer func() {
+		cancel()
+		<-finished
+	}()
+	for _, phase := range []struct {
+		name    string
+		reached <-chan struct{}
+		resume  chan struct{}
+	}{
+		{"open raw-log cursor", reading, resumeRead},
+		{"uncommitted rollup writes", writing, resumeWrite},
+	} {
+		select {
+		case <-phase.reached:
+		case <-finished:
+			t.Fatalf("backfill stopped before %s: %v", phase.name, backfillErr)
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v", phase.name, ctx.Err())
+		}
+		for range 3 {
+			started := time.Now()
+			outcome := h.post(t, "/v1/chat/completions", relayTestBody)
+			t.Logf("local relay with %s: %s", phase.name, time.Since(started))
+			require.NoError(t, ctx.Err())
+			require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+			assert.Equal(t, baseline.body, outcome.body)
+			assert.Equal(t, baseline.quota, outcome.quota)
+			assert.Equal(t, outcome.quota, outcome.log.Quota)
+			assert.Equal(t, baseline.log.PromptTokens, outcome.log.PromptTokens)
+			assert.Equal(t, baseline.log.CompletionTokens, outcome.log.CompletionTokens)
+			assert.Equal(t, channel.Id, outcome.log.ChannelId)
+		}
+		close(phase.resume)
+	}
+	<-finished
+	require.NoError(t, backfillErr)
+}
+
 func setupRelayRouterTestDB(t *testing.T) {
+	t.Helper()
+	path := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	setupRelayRouterDatabase(t, "local", path)
+}
+
+func setupRelayRouterDatabase(t *testing.T, dsn, sqlitePath string) {
 	t.Helper()
 
 	gin.SetMode(gin.TestMode)
@@ -216,13 +408,14 @@ func setupRelayRouterTestDB(t *testing.T) {
 	originalSQLitePath := common.SQLitePath
 	originalMainDatabaseType := common.MainDatabaseType()
 	originalLogDatabaseType := common.LogDatabaseType()
-	originalSQLDSN, hadSQLDSN := os.LookupEnv("SQL_DSN")
+	originalDB, originalLogDB := model.DB, model.LOG_DB
 
 	common.IsMasterNode = false
 	common.RedisEnabled = false
-	common.SQLitePath = fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	common.SQLitePath = sqlitePath
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, os.Setenv("SQL_DSN", "local"))
+	t.Setenv("SQL_DSN", dsn)
+	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}))
@@ -235,10 +428,6 @@ func setupRelayRouterTestDB(t *testing.T) {
 		common.RedisEnabled = originalRedisEnabled
 		common.SQLitePath = originalSQLitePath
 		common.SetDatabaseTypes(originalMainDatabaseType, originalLogDatabaseType)
-		if hadSQLDSN {
-			require.NoError(t, os.Setenv("SQL_DSN", originalSQLDSN))
-		} else {
-			require.NoError(t, os.Unsetenv("SQL_DSN"))
-		}
+		model.DB, model.LOG_DB = originalDB, originalLogDB
 	})
 }

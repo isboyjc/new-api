@@ -20,17 +20,25 @@ type analysisLabel struct {
 	ChannelID int    `json:"channel_id,omitempty"`
 }
 
+type analysisCounts struct {
+	Total         int   `json:"total"`
+	Success       int   `json:"success"`
+	Failure       int   `json:"failure"`
+	ClientErrors  int   `json:"client_errors"`
+	Cancelled     int   `json:"cancelled"`
+	Interrupted   int   `json:"interrupted"`
+	InputTokens   int64 `json:"input_tokens"`
+	OutputTokens  int64 `json:"output_tokens"`
+	ChargedQuota  int64 `json:"charged_quota"`
+	RefundedQuota int64 `json:"refunded_quota"`
+}
+
 type ChannelAnalysisRow struct {
 	analysisLabel
+	analysisCounts
 	ChannelStatus *int                 `json:"channel_status,omitempty"`
 	ModelManaged  bool                 `json:"model_managed,omitempty"`
 	Historical    bool                 `json:"historical,omitempty"`
-	Total         int                  `json:"total"`
-	Success       int                  `json:"success"`
-	Failure       int                  `json:"failure"`
-	ClientErrors  int                  `json:"client_errors"`
-	Cancelled     int                  `json:"cancelled"`
-	Interrupted   int                  `json:"interrupted"`
 	SuccessRate   *float64             `json:"success_rate"`
 	CacheHitRate  *float64             `json:"cache_hit_rate"`
 	Input         *[3]float64          `json:"input"`
@@ -43,6 +51,7 @@ type ChannelAnalysisRow struct {
 	Average       *float64             `json:"average"`
 	TimedAttempts int                  `json:"timed_attempts"`
 	RPM           float64              `json:"rpm"`
+	HasChildren   bool                 `json:"has_children,omitempty"`
 	Children      []ChannelAnalysisRow `json:"children,omitempty"`
 }
 
@@ -51,6 +60,10 @@ type ChannelAnalysisQuery struct {
 	Keyword           string
 	ModelRule         *int
 	ByModel           bool
+	Details           bool
+	DetailModel       *string
+	SuccessRateBelow  *float64
+	TTFTP95Above      *float64
 	ReadUntil         int64
 	ReportSuccessRate bool
 }
@@ -86,28 +99,149 @@ type analysisMetadata struct {
 	} `json:"response_model"`
 }
 
-type analysisBucket struct {
-	row                                 ChannelAnalysisRow
-	hits, cacheSamples                  int
-	input, output, ttft, tpot, e2e, tps []float64
-	starts, ends                        []int64
+type analysisStats struct {
+	analysisCounts
+	Hits          int                  `json:"hits"`
+	CacheSamples  int                  `json:"cache_samples"`
+	Input         analysisDistribution `json:"input"`
+	Output        analysisDistribution `json:"output"`
+	TTFT          analysisDistribution `json:"ttft"`
+	TPOT          analysisDistribution `json:"tpot"`
+	E2E           analysisDistribution `json:"e2e"`
+	TPS           analysisDistribution `json:"tps"`
+	BusyMS        int64                `json:"busy_ms"`
+	Peak          int                  `json:"peak"`
+	TimedAttempts int                  `json:"timed_attempts"`
+	CarryOut      int                  `json:"carry_out,omitempty"`
 }
 
-func QueryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]ChannelAnalysisRow, error) {
+type analysisBucket struct {
+	analysisStats
+	starts, ends         []int64
+	lateStarts, lateEnds []int64
+	// Peak across disjoint windows is a maximum; across pairs in the same
+	// window we only know the sum of their maxima, an upper bound.
+	peaks   map[int64]int
+	carries map[int64]int
+}
+
+type analysisPair struct {
+	channel int
+	name    string
+}
+
+func readAnalysisMetadata(log *model.Log) analysisMetadata {
+	var meta analysisMetadata
+	if log.Other != "" {
+		_ = common.UnmarshalJsonStr(log.Other, &meta)
+	}
+	return meta
+}
+
+func (m *analysisMetadata) requestedModel(log *model.Log) string {
+	return cmp.Or(m.Admin.RequestedModel, m.ResponseModel.RequestedModel, log.ModelName)
+}
+
+func (m *analysisMetadata) isAttempt(log *model.Log) bool {
+	return log.Type != model.LogTypeRefund && !m.ViolationFee &&
+		m.PreConsumed == nil && m.ActualQuota == nil && (m.TaskID == "" || m.IsTask)
+}
+
+func (m *analysisMetadata) contributes(log *model.Log, from, until int64) bool {
+	if log.CreatedAt < until && (m.isAttempt(log) || log.Quota != 0 || log.PromptTokens != 0 || log.CompletionTokens != 0) {
+		return true
+	}
+	return m.isAttempt(log) && m.Admin.Start > 0 && m.Admin.End > m.Admin.Start &&
+		m.Admin.Start < until*1000 && m.Admin.End > from*1000
+}
+
+func (m *analysisMetadata) completedBeyondLookahead(log *model.Log) bool {
+	return m.isAttempt(log) && m.Admin.Start > 0 && m.Admin.End > m.Admin.Start &&
+		log.CreatedAt*1000-m.Admin.Start >= analysisLookahead*1000
+}
+
+func (b *analysisBucket) collect(log *model.Log, m *analysisMetadata, from, until int64, timingStoredSeparately bool) {
+	if log.CreatedAt < until {
+		switch log.Type {
+		case model.LogTypeConsume:
+			b.ChargedQuota += int64(log.Quota)
+			b.InputTokens += int64(log.PromptTokens)
+			b.OutputTokens += int64(log.CompletionTokens)
+		case model.LogTypeRefund:
+			b.RefundedQuota += int64(log.Quota)
+		}
+		if m.isAttempt(log) {
+			b.record(log, m)
+		}
+	}
+	if timingStoredSeparately || !m.isAttempt(log) {
+		return
+	}
+	start, end := m.Admin.Start, m.Admin.End
+	from *= 1000
+	until *= 1000
+	if start > 0 && end > start && start < until && end > from {
+		b.starts = append(b.starts, max(start, from))
+		b.ends = append(b.ends, min(end, until))
+		b.TimedAttempts++
+		// The same logged attempt will also be observed by the next window.
+		if end > until && log.CreatedAt*1000 >= until {
+			b.CarryOut++
+		}
+	}
+}
+
+func QueryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]ChannelAnalysisRow, ChannelAnalysisCoverage, error) {
+	for range 2 {
+		var rows []ChannelAnalysisRow
+		var coverage ChannelAnalysisCoverage
+		err := model.WithChannelAnalysisSnapshot(ctx, func(snapshot context.Context) (err error) {
+			rows, coverage, err = queryChannelAnalysis(snapshot, query)
+			return err
+		})
+		if err != nil || coverage.rawStart == 0 || !model.ChannelAnalysisUsesSeparateLogs() {
+			return rows, coverage, err
+		}
+		// Raw reads also support a separate log database. Cleanup advances
+		// this marker before its first delete, so retry any overlapping read.
+		progress, err := model.GetChannelAnalysisProgress(ctx)
+		if err != nil {
+			return nil, coverage, err
+		}
+		if progress.RawLogsAvailableFrom <= max(coverage.rawStart, coverage.rawBoundary) {
+			return rows, coverage, nil
+		}
+	}
+	return nil, ChannelAnalysisCoverage{}, model.ErrChannelAnalysisBudget
+}
+
+func queryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]ChannelAnalysisRow, ChannelAnalysisCoverage, error) {
+	var coverage ChannelAnalysisCoverage
 	channels, metadataNames, err := model.GetChannelAnalysisConfig(ctx)
 	if err != nil {
-		return nil, err
+		return nil, coverage, err
 	}
 	keyword := strings.ToLower(query.Keyword)
 	modelMatches := query.modelMatcher()
 	channelByID := make(map[int]*model.Channel, len(channels))
 	channelModels := make(map[int]map[string]struct{}, len(channels))
 	managedModels := make(map[string]struct{})
+	historicalNames := make(map[int]string)
 	groups := make(map[analysisLabel]map[analysisLabel]*analysisBucket)
+	overview := query.overview()
+	totals := make(map[analysisLabel]*analysisBucket)
+	hasChildren := make(map[analysisLabel]bool)
 	pairBucket := func(channel analysisLabel, name string) *analysisBucket {
 		parent, child := channel, analysisLabel{Name: name}
 		if query.ByModel {
 			parent, child = child, parent
+		}
+		if overview {
+			if totals[parent] == nil {
+				totals[parent] = &analysisBucket{}
+			}
+			hasChildren[parent] = true
+			return totals[parent]
 		}
 		if groups[parent] == nil {
 			groups[parent] = make(map[analysisLabel]*analysisBucket)
@@ -122,7 +256,7 @@ func QueryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]Ch
 	var matchingChannels []int
 	for i := range channels {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, coverage, err
 		}
 		channel := &channels[i]
 		channelByID[channel.Id] = channel
@@ -130,11 +264,11 @@ func QueryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]Ch
 		channelModels[channel.Id] = models
 		matches := (query.Channel == 0 || query.Channel == channel.Id) &&
 			strings.Contains(strings.ToLower(channel.Name), keyword)
-		label := analysisLabel{Name: channel.Name, ChannelID: channel.Id}
+		label := analysisLabel{ChannelID: channel.Id}
 		if matches && keyword != "" {
 			matchingChannels = append(matchingChannels, channel.Id)
 		}
-		if matches && !query.ByModel && query.ModelName == "" {
+		if matches && !query.ByModel && !query.hasModelFilter() {
 			groups[label] = make(map[analysisLabel]*analysisBucket)
 		}
 		for _, name := range channel.GetConfiguredModels() {
@@ -145,9 +279,6 @@ func QueryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]Ch
 			}
 		}
 	}
-	if keyword != "" && len(matchingChannels) == 0 {
-		return []ChannelAnalysisRow{}, nil
-	}
 	for _, name := range metadataNames {
 		managedModels[name] = struct{}{}
 		if query.ByModel && query.Channel == 0 && keyword == "" && modelMatches(name) {
@@ -157,84 +288,126 @@ func QueryChannelAnalysis(ctx context.Context, query ChannelAnalysisQuery) ([]Ch
 			}
 		}
 	}
-	from, until := query.StartTimestamp*1000, (query.EndTimestamp+1)*1000
-	err = model.StreamChannelAnalysis(ctx, query.LogFilter, query.ReadUntil, matchingChannels, func(log *model.Log) {
-		var meta analysisMetadata
-		if log.Other != "" {
-			_ = common.UnmarshalJsonStr(log.Other, &meta)
+	channelName := func(id int, snapshot string) string {
+		if channel := channelByID[id]; channel != nil {
+			return channel.Name
 		}
-		// Both task submissions and later quota adjustments can be consume logs.
-		if meta.ViolationFee || meta.PreConsumed != nil || meta.ActualQuota != nil || (meta.TaskID != "" && !meta.IsTask) {
-			return
+		if historicalNames[id] == "" && snapshot != "" {
+			historicalNames[id] = snapshot
 		}
-		start, end := meta.Admin.Start, meta.Admin.End
-		overlaps := start > 0 && end > start && start < until && end > from
-		inWindow := log.CreatedAt <= query.EndTimestamp
-		if !inWindow && !overlaps {
-			return
+		return historicalNames[id]
+	}
+	filter := func(pair analysisPair, snapshot string) (string, bool) {
+		snapshot = channelName(pair.channel, snapshot)
+		name := analysisModelName(pair.name, channelModels[pair.channel])
+		return name, modelMatches(name) && strings.Contains(strings.ToLower(snapshot), keyword)
+	}
+	coverage, err = queryAnalysisWindows(ctx, query, matchingChannels, func(identity model.ChannelAnalysisIdentity) bool {
+		_, matches := filter(analysisPair{channel: identity.ChannelID, name: identity.ModelName}, identity.ChannelName)
+		return matches
+	}, func(pair analysisPair, snapshot string) *analysisBucket {
+		name, matches := filter(pair, snapshot)
+		if !matches {
+			return nil
 		}
-		requested := cmp.Or(meta.Admin.RequestedModel, meta.ResponseModel.RequestedModel, log.ModelName)
-		name := analysisModelName(requested, channelModels[log.ChannelId])
-		if !modelMatches(name) {
-			return
+		return pairBucket(analysisLabel{ChannelID: pair.channel}, name)
+	}, func(label analysisLabel, snapshot string) *analysisBucket {
+		channelName(label.ChannelID, snapshot)
+		if totals[label] == nil {
+			totals[label] = &analysisBucket{}
 		}
-		label := analysisLabel{ChannelID: log.ChannelId}
-		if channel := channelByID[log.ChannelId]; channel != nil {
-			label.Name = channel.Name
-		}
-		bucket := pairBucket(label, name)
-		if overlaps {
-			bucket.starts = append(bucket.starts, max(start, from))
-			bucket.ends = append(bucket.ends, min(end, until))
-		}
-		if inWindow {
-			bucket.record(log, &meta)
-		}
+		hasChildren[label] = true
+		return totals[label]
 	})
 	if err != nil {
-		return nil, err
+		return nil, coverage, err
 	}
 
-	seconds := query.EndTimestamp - query.StartTimestamp + 1
+	seconds := coverage.CoveredSeconds
+	for label := range totals {
+		groups[label] = nil
+	}
 	results := make([]ChannelAnalysisRow, 0, len(groups))
+	filterChildren := query.hasMetricFilter()
 	for parent, children := range groups {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, coverage, err
 		}
 		var total analysisBucket
+		if stored := totals[parent]; stored != nil {
+			total = *stored
+			total.deduplicateAttempts(coverage.starts)
+		}
+		var childRows []ChannelAnalysisRow
 		for label, bucket := range children {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, coverage, err
 			}
-			child := bucket.summary(label, seconds, query.ReportSuccessRate)
+			bucket.deduplicateAttempts(coverage.starts)
+			child := bucket.summary(label, seconds, query.ReportSuccessRate, !coverage.ConcurrencyUnavailable)
+			total.merge(bucket)
+			coverage.Approximate = coverage.Approximate || bucket.binned()
+			if filterChildren && !query.matchesMetrics(child) {
+				continue
+			}
 			channelID, name := parent.ChannelID, label.Name
 			if query.ByModel {
 				channelID, name = label.ChannelID, parent.Name
 				if channel := channelByID[channelID]; channel != nil {
 					child.ChannelStatus = &channel.Status
+					child.Name = channel.Name
+				} else {
+					child.Name = historicalNames[channelID]
 				}
 			} else {
 				_, child.ModelManaged = managedModels[name]
 			}
 			_, configured := channelModels[channelID][name]
 			child.Historical = !configured
-			total.row.Children = append(total.row.Children, child)
-			total.merge(bucket)
+			childRows = append(childRows, child)
 		}
-		slices.SortFunc(total.row.Children, compareAnalysisRows)
-		row := total.summary(parent, seconds, query.ReportSuccessRate)
+		if filterChildren && len(childRows) == 0 {
+			continue
+		}
+		slices.SortFunc(childRows, compareAnalysisRows)
+		row := total.summary(parent, seconds, query.ReportSuccessRate, !coverage.ConcurrencyUnavailable)
+		coverage.Approximate = coverage.Approximate || total.binned()
+		row.Children = childRows
+		row.HasChildren = hasChildren[parent]
 		if query.ByModel {
 			_, row.ModelManaged = managedModels[parent.Name]
 			row.Historical = !row.ModelManaged
 		} else if channel := channelByID[parent.ChannelID]; channel != nil {
 			row.ChannelStatus = &channel.Status
+			row.Name = channel.Name
 		} else {
 			row.Historical = true
+			row.Name = historicalNames[parent.ChannelID]
 		}
 		results = append(results, row)
 	}
 	slices.SortFunc(results, compareAnalysisRows)
-	return results, nil
+	return results, coverage, nil
+}
+
+func (q ChannelAnalysisQuery) hasModelFilter() bool {
+	return q.ModelName != "" || q.DetailModel != nil
+}
+
+func (q ChannelAnalysisQuery) overview() bool {
+	return !q.Details && q.Channel == 0 && q.Keyword == "" && !q.hasModelFilter() &&
+		!q.hasMetricFilter() && q.EndTimestamp-q.StartTimestamp+1 > analysisDay
+}
+
+func (q ChannelAnalysisQuery) hasMetricFilter() bool {
+	return q.SuccessRateBelow != nil || q.TTFTP95Above != nil
+}
+
+func (q ChannelAnalysisQuery) matchesMetrics(row ChannelAnalysisRow) bool {
+	if q.SuccessRateBelow != nil && (row.SuccessRate == nil || *row.SuccessRate >= *q.SuccessRateBelow) {
+		return false
+	}
+	return q.TTFTP95Above == nil || (row.TTFT != nil && row.TTFT[1]/1000 > *q.TTFTP95Above)
 }
 
 func analysisModelName(requested string, configured map[string]struct{}) string {
@@ -257,6 +430,9 @@ func analysisModelName(requested string, configured map[string]struct{}) string 
 }
 
 func (q ChannelAnalysisQuery) modelMatcher() func(string) bool {
+	if q.DetailModel != nil {
+		return func(name string) bool { return name == *q.DetailModel }
+	}
 	if q.ModelRule != nil {
 		rule := model.Model{ModelName: q.ModelName, NameRule: *q.ModelRule}
 		return rule.MatchesName
@@ -301,32 +477,32 @@ func (m *analysisMetadata) cancelled() bool {
 }
 
 func (b *analysisBucket) record(log *model.Log, m *analysisMetadata) {
-	b.row.Total++
+	b.Total++
 	switch m.outcome(log.Type) {
 	case OutcomeIgnored:
 		if m.cancelled() {
-			b.row.Cancelled++
+			b.Cancelled++
 		} else {
-			b.row.ClientErrors++
+			b.ClientErrors++
 		}
 		return
 	case OutcomeFailure:
-		b.row.Failure++
+		b.Failure++
 		if log.Type == model.LogTypeConsume && !m.IsTask {
-			b.row.Interrupted++
+			b.Interrupted++
 		}
 		return
 	}
-	b.row.Success++
+	b.Success++
 	if m.CacheTokens != nil {
-		b.cacheSamples++
+		b.CacheSamples++
 		if *m.CacheTokens > 0 {
-			b.hits++
+			b.Hits++
 		}
 	}
 	if log.PromptTokens > 0 || log.CompletionTokens > 0 {
-		b.input = append(b.input, float64(log.PromptTokens))
-		b.output = append(b.output, float64(log.CompletionTokens))
+		b.Input.add(float64(log.PromptTokens))
+		b.Output.add(float64(log.CompletionTokens))
 	}
 	duration, first := float64(m.Admin.End-m.Admin.Start), m.Admin.TTFT
 	if m.Admin.Start == 0 {
@@ -338,70 +514,118 @@ func (b *analysisBucket) record(log *model.Log, m *analysisMetadata) {
 		duration, first = float64(log.UseTime)*1000, m.FRT
 	}
 	if duration > 0 {
-		b.e2e = append(b.e2e, duration)
+		b.E2E.add(duration)
 	}
 	if !log.IsStream || first <= 0 {
 		return
 	}
-	b.ttft = append(b.ttft, first)
+	b.TTFT.add(first)
 	if log.CompletionTokens > 1 && duration > first {
 		perToken := (duration - first) / float64(log.CompletionTokens-1)
-		b.tpot = append(b.tpot, perToken)
-		b.tps = append(b.tps, 1000/perToken)
+		b.TPOT.add(perToken)
+		b.TPS.add(1000 / perToken)
 	}
 }
 
-// Merge observations, not percentiles or concurrency peaks.
-func (b *analysisBucket) merge(child *analysisBucket) {
-	b.row.Total += child.row.Total
-	b.row.Success += child.row.Success
-	b.row.Failure += child.row.Failure
-	b.row.ClientErrors += child.row.ClientErrors
-	b.row.Cancelled += child.row.Cancelled
-	b.row.Interrupted += child.row.Interrupted
-	b.hits += child.hits
-	b.cacheSamples += child.cacheSamples
-	b.input = append(b.input, child.input...)
-	b.output = append(b.output, child.output...)
-	b.ttft = append(b.ttft, child.ttft...)
-	b.tpot = append(b.tpot, child.tpot...)
-	b.e2e = append(b.e2e, child.e2e...)
-	b.tps = append(b.tps, child.tps...)
-	b.starts = append(b.starts, child.starts...)
-	b.ends = append(b.ends, child.ends...)
+func (b *analysisStats) merge(child *analysisStats) {
+	b.Total += child.Total
+	b.Success += child.Success
+	b.Failure += child.Failure
+	b.ClientErrors += child.ClientErrors
+	b.Cancelled += child.Cancelled
+	b.Interrupted += child.Interrupted
+	b.InputTokens += child.InputTokens
+	b.OutputTokens += child.OutputTokens
+	b.ChargedQuota += child.ChargedQuota
+	b.RefundedQuota += child.RefundedQuota
+	b.Hits += child.Hits
+	b.CacheSamples += child.CacheSamples
+	b.Input.merge(&child.Input)
+	b.Output.merge(&child.Output)
+	b.TTFT.merge(&child.TTFT)
+	b.TPOT.merge(&child.TPOT)
+	b.E2E.merge(&child.E2E)
+	b.TPS.merge(&child.TPS)
+	b.BusyMS += child.BusyMS
+	b.TimedAttempts += child.TimedAttempts
+	b.Peak = max(b.Peak, child.Peak)
 }
 
-func (b *analysisBucket) summary(label analysisLabel, seconds int64, reportSuccessRate bool) ChannelAnalysisRow {
-	row := b.row
-	row.analysisLabel = label
-	row.RPM = float64(row.Total) * 60 / float64(seconds)
+func (b *analysisStats) binned() bool {
+	return b.Input.Bins != nil || b.Output.Bins != nil || b.TTFT.Bins != nil ||
+		b.TPOT.Bins != nil || b.E2E.Bins != nil || b.TPS.Bins != nil
+}
+
+func (b *analysisBucket) merge(child *analysisBucket) {
+	b.analysisStats.merge(&child.analysisStats)
+	for window, peak := range child.peaks {
+		if b.peaks == nil {
+			b.peaks = make(map[int64]int)
+		}
+		b.peaks[window] += peak
+	}
+	b.starts = append(b.starts, child.starts...)
+	b.ends = append(b.ends, child.ends...)
+	b.lateStarts = append(b.lateStarts, child.lateStarts...)
+	b.lateEnds = append(b.lateEnds, child.lateEnds...)
+}
+
+func (b *analysisBucket) deduplicateAttempts(starts map[int64]bool) {
+	for end, count := range b.carries {
+		if starts[end] {
+			b.TimedAttempts -= count
+		}
+	}
+}
+
+func (b *analysisBucket) summary(label analysisLabel, seconds int64, reportSuccessRate, reportConcurrency bool) ChannelAnalysisRow {
+	row := ChannelAnalysisRow{analysisLabel: label, analysisCounts: b.analysisCounts}
+	if seconds > 0 {
+		row.RPM = float64(row.Total) * 60 / float64(seconds)
+	}
 	if count := row.Success + row.Failure; reportSuccessRate && count > 0 {
 		row.SuccessRate = new(100 * float64(row.Success) / float64(count))
 	}
-	if b.cacheSamples > 0 {
-		row.CacheHitRate = new(100 * float64(b.hits) / float64(b.cacheSamples))
+	if b.CacheSamples > 0 {
+		row.CacheHitRate = new(100 * float64(b.Hits) / float64(b.CacheSamples))
 	}
-	row.Input, row.Output = percentiles(b.input), percentiles(b.output)
-	row.TTFT, row.TPOT = percentiles(b.ttft), percentiles(b.tpot)
-	row.E2E, row.TPS = percentiles(b.e2e), percentiles(b.tps)
-	row.TimedAttempts = len(b.starts)
-	if row.TimedAttempts > 0 {
-		slices.Sort(b.starts)
-		slices.Sort(b.ends)
-		var busyMS int64
-		peak, finished := 0, 0
-		for i, start := range b.starts {
-			// Intervals are half-open: back-to-back attempts do not overlap.
-			for b.ends[finished] <= start {
-				finished++
-			}
-			peak = max(peak, i+1-finished)
-			busyMS += b.ends[i] - start
-		}
-		row.Peak = &peak
-		row.Average = new(float64(busyMS) / float64(seconds*1000))
+	row.Input, row.Output = b.Input.percentiles(), b.Output.percentiles()
+	row.TTFT, row.TPOT = b.TTFT.percentiles(), b.TPOT.percentiles()
+	row.E2E, row.TPS = b.E2E.percentiles(), b.TPS.percentiles()
+	if !reportConcurrency || b.TimedAttempts == 0 || seconds <= 0 {
+		return row
 	}
+	latePeak, _ := analysisConcurrency(b.lateStarts, b.lateEnds)
+	// The child bucket is merged into its parent after summary; sorting a
+	// concatenation must not overwrite its original intervals.
+	starts, ends := b.starts, b.ends
+	if len(b.lateStarts) != 0 {
+		starts = slices.Concat(starts, b.lateStarts)
+		ends = slices.Concat(ends, b.lateEnds)
+	}
+	rawPeak, rawBusy := analysisConcurrency(starts, ends)
+	row.TimedAttempts = b.TimedAttempts
+	peak := rawPeak
+	for _, windowPeak := range b.peaks {
+		peak = max(peak, windowPeak+latePeak)
+	}
+	row.Peak = &peak
+	row.Average = new(float64(rawBusy+b.BusyMS) / float64(seconds*1000))
 	return row
+}
+
+func analysisConcurrency(starts, ends []int64) (peak int, busyMS int64) {
+	slices.Sort(starts)
+	slices.Sort(ends)
+	finished := 0
+	for i, start := range starts {
+		for ends[finished] <= start {
+			finished++
+		}
+		peak = max(peak, i+1-finished)
+		busyMS += ends[i] - start
+	}
+	return peak, busyMS
 }
 
 func percentiles(values []float64) *[3]float64 {

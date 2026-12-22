@@ -184,7 +184,11 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 
 func TestChannelAnalysisRequiresChannelAndLogAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.UserSession{}, &model.AuditLog{}, &model.Channel{}, &model.Model{}, &model.Log{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.Option{}))
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.UserAccessToken{}, &model.UserSession{}, &model.AuditLog{}, &model.Channel{}, &model.Model{},
+		&model.Log{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.Option{},
+		&model.ChannelAnalysisWindow{}, &model.ChannelAnalysisAggregate{}, &model.ChannelAnalysisAttempt{}, &model.ChannelAnalysisProgress{},
+	))
 	wasMaster := common.IsMasterNode
 	common.IsMasterNode = true
 	err := authz.Init(model.DB)

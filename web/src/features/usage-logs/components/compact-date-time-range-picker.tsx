@@ -35,6 +35,7 @@ interface CompactDateTimeRangePickerProps {
   end?: Date
   onChange: (range: { start?: Date; end?: Date }) => void
   className?: string
+  shortLabel?: boolean
 }
 
 function toInputValue(date?: Date): string {
@@ -52,6 +53,7 @@ export function CompactDateTimeRangePicker({
   end,
   onChange,
   className,
+  shortLabel,
 }: CompactDateTimeRangePickerProps) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
@@ -137,7 +139,11 @@ export function CompactDateTimeRangePicker({
         }
       >
         <CalendarDays className='text-muted-foreground size-4 shrink-0' />
-        <span className='hidden truncate sm:block'>{label}</span>
+        <span className='hidden truncate sm:block' title={label}>
+          {shortLabel && start && end
+            ? `${dayjs(start).format('MM/DD HH:mm')} ~ ${dayjs(end).format('MM/DD HH:mm')}`
+            : label}
+        </span>
         <span className='min-w-0 [overflow-wrap:anywhere] whitespace-normal sm:hidden'>
           {mobileLabel}
         </span>

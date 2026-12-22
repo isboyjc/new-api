@@ -15,6 +15,7 @@
 #   SESSION_SECRET=<long-random-string>
 # Optional:
 #   NEW_API_IMAGE=ghcr.io/isboyjc/new-api:dokploy-20260921-abc1234  # pin an exact build
+#   CHANNEL_ANALYSIS_AGGREGATION_ENABLED=false  # pause background aggregation
 
 services:
   new-api:
@@ -40,6 +41,9 @@ services:
       - TZ=Asia/Shanghai
       - ERROR_LOG_ENABLED=true
       - BATCH_UPDATE_ENABLED=true
+      - CHANNEL_ANALYSIS_AGGREGATION_ENABLED=${CHANNEL_ANALYSIS_AGGREGATION_ENABLED:-true}
+      - CHANNEL_ANALYSIS_BATCH_MAX_ROWS=${CHANNEL_ANALYSIS_BATCH_MAX_ROWS:-50000}
+      - CHANNEL_ANALYSIS_BATCH_MAX_METADATA_MB=${CHANNEL_ANALYSIS_BATCH_MAX_METADATA_MB:-32}
       - NODE_NAME=new-api-node-1
       # - STREAMING_TIMEOUT=300
     volumes:

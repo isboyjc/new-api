@@ -23,8 +23,13 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
-import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group'
+import { Label } from '@/components/ui/label'
 import { getNameRuleOptions } from '@/features/models/constants'
 import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
 import dayjs from '@/lib/dayjs'
@@ -77,118 +82,132 @@ export function AnalysisFilters(props: {
   return (
     <form
       ref={form}
-      className='flex min-w-0 flex-1 flex-col gap-2 max-md:basis-full'
+      aria-label={t('Filters')}
+      className='flex max-w-full min-w-0 flex-auto flex-wrap items-center gap-1.5 max-md:basis-full'
       onSubmit={(event) => {
         event.preventDefault()
         apply()
       }}
     >
-      <div className='flex flex-wrap items-center gap-2'>
+      <Input
+        className='w-32 max-w-full'
+        aria-label={t('Channel name or ID')}
+        placeholder={t('Channel name or ID')}
+        value={channel}
+        maxLength={128}
+        onChange={(event) => setChannel(event.target.value)}
+      />
+      <div className='flex w-36 max-w-full min-w-0 items-center gap-1.5'>
         <Input
-          className='min-w-0 flex-1 basis-[40%] sm:max-w-52 sm:basis-40'
-          aria-label={t('Channel name or ID')}
-          placeholder={t('Channel name or ID')}
-          value={channel}
-          maxLength={128}
-          onChange={(event) => setChannel(event.target.value)}
-        />
-        <div className='flex min-w-0 flex-1 basis-[40%] items-center gap-1.5 sm:max-w-64 sm:basis-40'>
-          <Input
-            className='min-w-0'
-            aria-label={t('Model name')}
-            placeholder={t('Model name')}
-            value={model}
-            maxLength={255}
-            onChange={(event) => {
-              setModel(event.target.value)
-              setModelRule(undefined)
-            }}
-          />
-          {modelRule !== undefined && (
-            <span className='text-muted-foreground max-w-24 truncate text-xs'>
-              {getNameRuleOptions(t)[modelRule].label}
-            </span>
-          )}
-        </div>
-        <CompactDateTimeRangePicker
-          className='min-h-8 min-w-0 flex-1 basis-36 text-xs max-sm:h-auto sm:max-w-80 sm:basis-60'
-          start={dayjs.unix(props.start).toDate()}
-          end={dayjs.unix(props.end).toDate()}
-          onChange={(range) => {
-            if (
-              !range.start ||
-              !range.end ||
-              range.start >= range.end ||
-              +range.start >= Date.now()
-            ) {
-              toast.error(t('Invalid time range'))
-              return
-            }
-            if (form.current?.reportValidity()) {
-              apply(dayjs(range.start).unix(), dayjs(range.end).unix())
-            }
+          className='min-w-0'
+          aria-label={t('Model name')}
+          placeholder={t('Model name')}
+          value={model}
+          maxLength={255}
+          onChange={(event) => {
+            setModel(event.target.value)
+            setModelRule(undefined)
           }}
         />
+        {modelRule !== undefined && (
+          <span className='text-muted-foreground max-w-24 truncate text-xs'>
+            {getNameRuleOptions(t)[modelRule].label}
+          </span>
+        )}
       </div>
-      <div className='flex flex-wrap items-end gap-2'>
-        <FieldGroup className='grid min-w-0 flex-1 basis-56 grid-cols-2 items-end gap-2 sm:max-w-80 sm:basis-72'>
-          <Field className='min-w-0 gap-1'>
-            <FieldLabel htmlFor={`${id}-success`} className='text-xs'>
-              {t('Success rate below (%)')}
-            </FieldLabel>
-            <Input
-              id={`${id}-success`}
-              type='number'
-              inputMode='decimal'
-              min={0}
-              max={100}
-              step='any'
-              disabled={props.successRateUnavailable}
-              value={successRateBelow}
-              onChange={(event) => setSuccessRateBelow(event.target.value)}
-            />
-          </Field>
-          <Field className='min-w-0 gap-1'>
-            <FieldLabel htmlFor={`${id}-ttft`} className='text-xs'>
-              {t('P95 TTFT above (s)')}
-            </FieldLabel>
-            <Input
-              id={`${id}-ttft`}
-              type='number'
-              inputMode='decimal'
-              min={0}
-              step='any'
-              value={ttftP95Above}
-              onChange={(event) => setTtftP95Above(event.target.value)}
-            />
-          </Field>
-        </FieldGroup>
-        <div className='flex items-center gap-2'>
-          <Button
-            type='submit'
-            size='icon'
-            variant='outline'
-            aria-label={t('Search')}
-            title={t('Search')}
+      <CompactDateTimeRangePicker
+        className='min-h-8 w-60 max-w-full min-w-0 text-xs max-sm:h-auto'
+        shortLabel
+        start={dayjs.unix(props.start).toDate()}
+        end={dayjs.unix(props.end).toDate()}
+        onChange={(range) => {
+          if (
+            !range.start ||
+            !range.end ||
+            range.start >= range.end ||
+            +range.start >= Date.now()
+          ) {
+            toast.error(t('Invalid time range'))
+            return
+          }
+          if (form.current?.reportValidity()) {
+            apply(dayjs(range.start).unix(), dayjs(range.end).unix())
+          }
+        }}
+      />
+      <InputGroup className='w-auto max-w-full'>
+        <InputGroupAddon className='min-w-0 px-1.5 py-0'>
+          <Label
+            htmlFor={`${id}-success`}
+            className='text-xs leading-tight font-normal whitespace-nowrap'
+            title={t('Success rate below (%)')}
           >
-            <Search />
-          </Button>
-          <Button
-            type='button'
-            variant='ghost'
-            onClick={() => {
-              setChannel('')
-              setModel('')
-              setModelRule(undefined)
-              setSuccessRateBelow('')
-              setTtftP95Above('')
-              void navigate({ search: { view: search.view } })
-            }}
+            {t('Success % <')}
+          </Label>
+        </InputGroupAddon>
+        <InputGroupInput
+          id={`${id}-success`}
+          className='w-14 flex-none px-1.5 tabular-nums'
+          aria-label={t('Success rate below (%)')}
+          type='number'
+          inputMode='decimal'
+          min={0}
+          max={100}
+          step='any'
+          disabled={props.successRateUnavailable}
+          value={successRateBelow}
+          onChange={(event) => setSuccessRateBelow(event.target.value)}
+        />
+      </InputGroup>
+      <InputGroup className='w-auto max-w-full'>
+        <InputGroupAddon className='min-w-0 px-1.5 py-0'>
+          <Label
+            htmlFor={`${id}-ttft`}
+            className='text-xs leading-tight font-normal whitespace-nowrap'
+            title={t('P95 TTFT above (s)')}
           >
-            <RotateCcw data-icon='inline-start' />
-            {t('Reset')}
-          </Button>
-        </div>
+            {t('P95 TTFT (s) >')}
+          </Label>
+        </InputGroupAddon>
+        <InputGroupInput
+          id={`${id}-ttft`}
+          className='w-14 flex-none px-1.5 tabular-nums'
+          aria-label={t('P95 TTFT above (s)')}
+          type='number'
+          inputMode='decimal'
+          min={0}
+          step='any'
+          value={ttftP95Above}
+          onChange={(event) => setTtftP95Above(event.target.value)}
+        />
+      </InputGroup>
+      <div className='flex items-center gap-1'>
+        <Button
+          type='submit'
+          size='icon'
+          variant='outline'
+          aria-label={t('Search')}
+          title={t('Search')}
+        >
+          <Search />
+        </Button>
+        <Button
+          type='button'
+          variant='ghost'
+          size='icon'
+          aria-label={t('Reset')}
+          title={t('Reset')}
+          onClick={() => {
+            setChannel('')
+            setModel('')
+            setModelRule(undefined)
+            setSuccessRateBelow('')
+            setTtftP95Above('')
+            void navigate({ search: { view: search.view } })
+          }}
+        >
+          <RotateCcw />
+        </Button>
       </div>
     </form>
   )

@@ -19,13 +19,14 @@ const (
 	SystemTaskStatusSucceeded SystemTaskStatus = "succeeded"
 	SystemTaskStatusFailed    SystemTaskStatus = "failed"
 
-	SystemTaskTypeLogCleanup     = "log_cleanup"
-	SystemTaskTypeChannelTest    = "channel_test"
-	SystemTaskTypeModelUpdate    = "model_update"
-	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
-	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
-	SystemTaskTypeChannelBalance = "channel_balance"
-	SystemTaskTypeCleanup        = "system_task_cleanup"
+	SystemTaskTypeLogCleanup      = "log_cleanup"
+	SystemTaskTypeChannelTest     = "channel_test"
+	SystemTaskTypeModelUpdate     = "model_update"
+	SystemTaskTypeMidjourneyPoll  = "midjourney_poll"
+	SystemTaskTypeAsyncTaskPoll   = "async_task_poll"
+	SystemTaskTypeChannelBalance  = "channel_balance"
+	SystemTaskTypeCleanup         = "system_task_cleanup"
+	SystemTaskTypeChannelAnalysis = "channel_analysis"
 
 	systemTaskCleanupBatchSize = 500
 )
@@ -372,7 +373,12 @@ func ClaimSystemTask(id int64, taskType string, runnerID string, lockUntil int64
 		return nil, false, err
 	}
 
-	acquired, expiredTaskID, err := acquireSystemTaskLock(taskType, task.TaskID, runnerID, now, lockUntil)
+	lockType := taskType
+	if taskType == SystemTaskTypeChannelAnalysis {
+		// Both tasks do sustained work against the log store.
+		lockType = SystemTaskTypeLogCleanup
+	}
+	acquired, expiredTaskID, err := acquireSystemTaskLock(lockType, task.TaskID, runnerID, now, lockUntil)
 	if err != nil || !acquired {
 		return nil, acquired, err
 	}

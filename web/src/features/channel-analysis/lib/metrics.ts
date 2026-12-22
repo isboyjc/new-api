@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 
+import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatCompactNumber, formatNumber } from '@/lib/format'
 
 import type { AnalysisRow } from '../api'
@@ -29,13 +30,14 @@ type MetricKey = Exclude<
   | 'channel_status'
   | 'model_managed'
   | 'historical'
+  | 'has_children'
   | 'children'
   | 'timed_attempts'
 >
 export type Metric = {
   key: MetricKey
   label: string
-  unit?: 'seconds' | 'ms' | 'percent' | 'tokens'
+  unit?: 'seconds' | 'ms' | 'percent' | 'tokens' | 'quota'
   better?: 'higher' | 'lower'
   distributed?: boolean
   help?: string
@@ -59,6 +61,9 @@ export function analysisMetrics(t: TFunction): Metric[] {
       label: t('Success rate'),
       unit: 'percent',
       better: 'higher',
+      help: t(
+        'Each logged attempt counts separately. Success rate excludes client errors and cancellations.'
+      ),
     },
     {
       key: 'cache_hit_rate',
@@ -119,8 +124,12 @@ export function analysisMetrics(t: TFunction): Metric[] {
     {
       key: 'rpm',
       label: t('RPM'),
-      help: t('Average logged attempts per minute over the entire period.'),
+      help: t('Average logged attempts per minute of covered data.'),
     },
+    { key: 'input_tokens', label: t('Total input tokens'), unit: 'tokens' },
+    { key: 'output_tokens', label: t('Total output tokens'), unit: 'tokens' },
+    { key: 'charged_quota', label: t('Usage charges'), unit: 'quota' },
+    { key: 'refunded_quota', label: t('Refund'), unit: 'quota' },
   ]
 }
 
@@ -144,6 +153,7 @@ export function formatMetric(
   locale?: string
 ) {
   if (value === undefined) return '-'
+  if (metric.unit === 'quota') return formatQuotaWithCurrency(value, { locale })
   if (metric.unit === 'seconds') {
     return value < 1000
       ? `${formatNumber(value, locale)}ms`

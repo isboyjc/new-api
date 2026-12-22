@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 
 	"github.com/bytedance/gopkg/util/gopool"
 )
@@ -285,7 +286,13 @@ func runSystemTaskScheduler() {
 			if latest.Status == model.SystemTaskStatusPending || latest.Status == model.SystemTaskStatusRunning {
 				continue // an active row already exists
 			}
-			if now-latest.UpdatedAt < int64(scheduled.Interval().Seconds()) {
+			interval := scheduled.Interval()
+			if scheduled.Type() == model.SystemTaskTypeChannelAnalysis && latest.Status == model.SystemTaskStatusFailed {
+				// A dense log window or a slow database can exceed the read
+				// budget repeatedly. Give the log store time to recover.
+				interval = max(interval, 30*time.Minute)
+			}
+			if now-latest.UpdatedAt < int64(interval.Seconds()) {
 				continue // not due yet
 			}
 		}
@@ -356,6 +363,7 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		return
 	}
 
+	prepared := false
 	for {
 		remaining, err := model.CountOldLog(ctx, payload.TargetTimestamp)
 		if err != nil {
@@ -369,6 +377,13 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		}
 		if state.Remaining == 0 {
 			break
+		}
+		if !prepared {
+			if err := perfmetrics.PrepareChannelAnalysisLogCleanup(ctx, payload.TargetTimestamp, time.Now()); err != nil {
+				failSystemTask(task, runnerID, err)
+				return
+			}
+			prepared = true
 		}
 
 		// Track whether this pass deleted anything so a fresh recount that still

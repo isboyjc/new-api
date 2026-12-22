@@ -16,17 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { AnalysisRow, AnalysisView } from '../api'
+import type { AnalysisRow } from '../api'
 
 export function filterAnalysisRows(
   rows: AnalysisRow[],
-  view: AnalysisView,
   successRateBelow?: number,
   ttftP95Above?: number
 ): AnalysisRow[] {
   if (successRateBelow === undefined && ttftP95Above === undefined) return rows
 
-  function matches(row: AnalysisRow): boolean {
+  return rows.filter((row) => {
     if (
       successRateBelow !== undefined &&
       (row.success_rate === null || row.success_rate >= successRateBelow)
@@ -38,13 +37,5 @@ export function filterAnalysisRows(
       ttftP95Above === undefined ||
       (p95 !== undefined && p95 / 1000 > ttftP95Above)
     )
-  }
-
-  if (view === 'channel') return rows.filter(matches)
-
-  return rows.flatMap((row) => {
-    const children = row.children?.filter(matches)
-    // The percentiles of the remaining children cannot reconstruct the model totals.
-    return children?.length ? [{ ...row, children }] : []
   })
 }

@@ -109,7 +109,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				mainType = common.DatabaseTypeSQLite
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
-			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}, &model.Model{}))
+			migrateChannelAnalysisFixtures(t, mainDB)
 			if tc.kind == "sqlite" {
 				previousPath := common.SQLitePath
 				t.Cleanup(func() { common.SQLitePath = previousPath })
@@ -154,6 +154,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, true, all[3]["success"])
 
 			t.Run("channel analysis across main and log databases", func(t *testing.T) {
+				query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-2*3600, now)
 				require.NoError(t, mainDB.Model(&model.Channel{}).Where("name = ?", "primary").
 					Update("models", "gpt-a,gpt-b").Error)
 				require.NoError(t, mainDB.Create(&model.Channel{Name: "secondary", Models: "gpt-a", Status: common.ChannelStatusManuallyDisabled}).Error)

@@ -132,6 +132,11 @@ func (h *relayHarness) waitIdle(t *testing.T) {
 func newRelayHarness(t *testing.T) *relayHarness {
 	t.Helper()
 	setupRelayRouterTestDB(t)
+	return startRelayHarness(t)
+}
+
+func startRelayHarness(t *testing.T) *relayHarness {
+	t.Helper()
 	require.NoError(t, i18n.Init())
 	ratio_setting.InitRatioSettings()
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.Task{}, &model.QuotaData{},

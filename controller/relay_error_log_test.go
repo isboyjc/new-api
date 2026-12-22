@@ -100,10 +100,10 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	}
 
 	t.Run("a cancelled request before the first response is not a channel failure", func(t *testing.T) {
-		require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Model{}))
+		migrateChannelAnalysisFixtures(t, database)
 		cancelled := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, http.StatusBadGateway)
 		processChannelError(ctx, channelSnapshot, cancelled, nil)
-		rows, err := perfmetrics.QueryChannelAnalysis(t.Context(), perfmetrics.ChannelAnalysisQuery{
+		rows, _, err := perfmetrics.QueryChannelAnalysis(t.Context(), perfmetrics.ChannelAnalysisQuery{
 			LogFilter: model.LogFilter{Channel: 101, StartTimestamp: stored.CreatedAt - 60, EndTimestamp: common.GetTimestamp()},
 			ReadUntil: common.GetTimestamp(),
 		})

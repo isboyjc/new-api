@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
@@ -23,6 +24,31 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(channelAnalysisHandler{})
+}
+
+type channelAnalysisHandler struct{}
+
+func (channelAnalysisHandler) Type() string { return model.SystemTaskTypeChannelAnalysis }
+
+func (channelAnalysisHandler) Enabled() bool { return perfmetrics.ChannelAnalysisAggregationEnabled() }
+
+func (channelAnalysisHandler) Interval() time.Duration { return 5 * time.Minute }
+
+func (channelAnalysisHandler) NewPayload() any { return nil }
+
+func (channelAnalysisHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	var err error
+	if perfmetrics.ChannelAnalysisAggregationEnabled() {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		err = perfmetrics.AdvanceChannelAnalysis(ctx, time.Now(), service.NewSystemTaskProgressReporter(task, runnerID))
+	}
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, nil, err)
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

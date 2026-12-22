@@ -107,6 +107,87 @@ func TestSystemTaskSchedulerSkipsDisabled(t *testing.T) {
 	assert.Equal(t, int64(0), countSystemTasks(t, handler.taskType))
 }
 
+func TestChannelAnalysisSchedulerBacksOffAfterFailure(t *testing.T) {
+	truncate(t)
+	handler := &stubScheduledHandler{taskType: model.SystemTaskTypeChannelAnalysis, enabled: true, interval: 5 * time.Minute}
+	withSystemTaskRegistry(t, handler)
+	task, err := model.CreateSystemTask(handler.Type(), nil, nil)
+	require.NoError(t, err)
+	_, claimed, err := model.ClaimSystemTask(task.ID, task.Type, "runner-a", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, model.FinishSystemTask(task.TaskID, "runner-a", model.SystemTaskStatusFailed, nil, "batch budget exceeded"))
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Where("id = ?", task.ID).
+		Update("updated_at", common.GetTimestamp()-int64((10*time.Minute).Seconds())).Error)
+	runSystemTaskScheduler()
+	assert.EqualValues(t, 1, countSystemTasks(t, handler.Type()))
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Where("id = ?", task.ID).
+		Update("updated_at", common.GetTimestamp()-int64((31*time.Minute).Seconds())).Error)
+	runSystemTaskScheduler()
+	assert.EqualValues(t, 2, countSystemTasks(t, handler.Type()))
+}
+
+func TestChannelAnalysisAndLogCleanupShareLeaseAndProtectHistory(t *testing.T) {
+	truncate(t)
+	t.Setenv("CHANNEL_ANALYSIS_AGGREGATION_ENABLED", "true")
+	require.NoError(t, model.DB.AutoMigrate(&model.ChannelAnalysisProgress{}))
+	t.Cleanup(func() {
+		model.DB.Where("id = ?", 1).Delete(&model.ChannelAnalysisProgress{})
+	})
+	start := time.Now().Add(-48 * time.Hour).Truncate(time.Hour).Unix()
+	target := start + 3750
+	require.NoError(t, model.DB.Create(&model.ChannelAnalysisProgress{ID: 1, AvailableFrom: start, ProcessedUntil: start + 3600}).Error)
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{CreatedAt: start + 10, ChannelId: 1, Type: model.LogTypeConsume},
+		{CreatedAt: start + 3700, ChannelId: 1, Type: model.LogTypeConsume},
+		{CreatedAt: start + 7300, ChannelId: 1, Type: model.LogTypeConsume},
+	}).Error)
+
+	claim := func(task *model.SystemTask, runner string, want bool) *model.SystemTask {
+		t.Helper()
+		claimedTask, claimed, err := model.ClaimSystemTask(task.ID, task.Type, runner, common.GetTimestamp()+60)
+		require.NoError(t, err)
+		require.Equal(t, want, claimed)
+		return claimedTask
+	}
+	analysis, err := model.CreateSystemTask(model.SystemTaskTypeChannelAnalysis, nil, nil)
+	require.NoError(t, err)
+	claim(analysis, "analysis-runner", true)
+	cleanup, err := StartLogCleanupTask(target)
+	require.NoError(t, err)
+	claim(cleanup, "cleanup-runner", false)
+	require.NoError(t, model.FinishSystemTask(analysis.TaskID, "analysis-runner", model.SystemTaskStatusSucceeded, nil, ""))
+
+	runLogCleanupTask(t.Context(), claim(cleanup, "cleanup-runner", true), "cleanup-runner")
+	failed, err := model.GetSystemTaskByTaskID(cleanup.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusFailed, failed.Status)
+	assert.Contains(t, failed.Error, "has not summarized")
+	count, err := model.CountOldLog(t.Context(), target)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, count)
+
+	t.Setenv("CHANNEL_ANALYSIS_AGGREGATION_ENABLED", "false")
+	cleanup, err = StartLogCleanupTask(target)
+	require.NoError(t, err)
+	claimedCleanup := claim(cleanup, "cleanup-runner", true)
+	analysis, err = model.CreateSystemTask(model.SystemTaskTypeChannelAnalysis, nil, nil)
+	require.NoError(t, err)
+	claim(analysis, "analysis-runner", false)
+	runLogCleanupTask(t.Context(), claimedCleanup, "cleanup-runner")
+	succeeded, err := model.GetSystemTaskByTaskID(cleanup.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, succeeded.Status)
+	count, err = model.CountOldLog(t.Context(), target)
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	progress, err := model.GetChannelAnalysisProgress(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, target, progress.RawLogsAvailableFrom)
+	claim(analysis, "analysis-runner", true)
+	require.NoError(t, model.FinishSystemTask(analysis.TaskID, "analysis-runner", model.SystemTaskStatusSucceeded, nil, ""))
+}
+
 func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 	truncate(t)
 

@@ -30,7 +30,14 @@ import {
   type RowSelectionState,
   type Table as TableInstance,
 } from '@tanstack/react-table'
-import { Box, ChevronDown, ChevronRight, Eraser, Radio } from 'lucide-react'
+import {
+  Box,
+  ChevronDown,
+  ChevronRight,
+  Eraser,
+  Loader2,
+  Radio,
+} from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -50,6 +57,7 @@ import { MODELS_DEFAULT_SECTION } from '@/features/models/section-registry'
 import { useMediaQuery } from '@/hooks'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { resolveModelProvider } from '@/lib/model-provider'
 import { cn } from '@/lib/utils'
@@ -67,20 +75,30 @@ type AnalysisTableProps = {
   rows: AnalysisRow[]
   view: AnalysisView
   expandGroups?: boolean
+  loadDetails?: (row: AnalysisRow) => Promise<AnalysisDetails>
   filters: ReactNode
   placeholder?: ReactNode
   note: ReactNode
 }
+
+type AnalysisDetails = {
+  children: AnalysisRow[]
+  coveragePercent?: number
+}
+
+type AnalysisTableRow = AnalysisRow & { detailCoveragePercent?: number }
 
 function RowIdentity(props: {
   row: Row<AnalysisRow>
   table: TableInstance<AnalysisRow>
   showNames: boolean
   comparing: boolean
+  loading: boolean
+  loadDetails?: (row: Row<AnalysisRow>) => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const row = props.row
-  const item = row.original
+  const item: AnalysisTableRow = row.original
   const parent = props.comparing ? row.getParentRow()?.original : undefined
   const label = (value: AnalysisRow) => {
     if (!value.channel_id) return value.name || t('Unknown')
@@ -105,8 +123,17 @@ function RowIdentity(props: {
   } else if (item.total === 0) {
     statusText = t('No samples')
   }
+  const coverageText =
+    item.detailCoveragePercent !== undefined &&
+    t('Data coverage: {{percent}}%', {
+      percent: formatNumber(
+        item.detailCoveragePercent,
+        toIntlLocale(i18n.resolvedLanguage || i18n.language)
+      ),
+    })
   const provider = !item.channel_id && resolveModelProvider(item.name)
   const expandLabel = row.getIsExpanded() ? t('Collapse') : t('Expand')
+  const ExpandIcon = row.getIsExpanded() ? ChevronDown : ChevronRight
   const linkClass = cn(
     'hover:text-primary block min-w-0 truncate underline decoration-current/35 underline-offset-2',
     !row.depth && 'font-semibold'
@@ -162,7 +189,13 @@ function RowIdentity(props: {
           size='icon-xs'
           aria-expanded={row.getIsExpanded()}
           aria-label={`${expandLabel}: ${name}`}
+          aria-busy={props.loading || undefined}
+          disabled={props.loading}
           onClick={() => {
+            if (item.has_children && !item.children && props.loadDetails) {
+              props.loadDetails(row)
+              return
+            }
             const table = props.table
             // Collapsing a repeated group header returns to its original page.
             if (table.getRowModel().rows[0]?.parentId === row.id) {
@@ -176,7 +209,11 @@ function RowIdentity(props: {
             row.toggleExpanded()
           }}
         >
-          {row.getIsExpanded() ? <ChevronDown /> : <ChevronRight />}
+          {props.loading ? (
+            <Loader2 className='animate-spin' />
+          ) : (
+            <ExpandIcon />
+          )}
         </Button>
       )}
       {item.channel_id && (
@@ -208,6 +245,15 @@ function RowIdentity(props: {
             {statusText}
           </div>
         )}
+        {coverageText && (
+          <div
+            role='status'
+            className='text-destructive line-clamp-2 text-[11px] leading-3.5 whitespace-normal'
+            title={coverageText}
+          >
+            {coverageText}
+          </div>
+        )}
       </div>
     </div>
   )
@@ -222,6 +268,25 @@ export function AnalysisTable(props: AnalysisTableProps) {
   const [compare, setCompare] = useState(false)
   const [expanded, setExpanded] = useState<ExpandedState>()
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
+  const [details, setDetails] = useState<Map<AnalysisRow, AnalysisDetails>>(
+    () => new Map()
+  )
+  const [loadingId, setLoadingId] = useState<string>()
+  const loadDetails = props.loadDetails
+  const tableRows = useMemo(
+    () =>
+      props.rows.map((row): AnalysisTableRow => {
+        const detail = details.get(row)
+        return detail
+          ? {
+              ...row,
+              children: detail.children,
+              detailCoveragePercent: detail.coveragePercent,
+            }
+          : row
+      }),
+    [props.rows, details]
+  )
   const metrics = useMemo(() => analysisMetrics(t), [t])
   const columns = useMemo<ColumnDef<AnalysisRow>[]>(
     () => [
@@ -234,6 +299,22 @@ export function AnalysisTable(props: AnalysisTableProps) {
             table={table}
             showNames={showNames}
             comparing={compare}
+            loading={loadingId === row.id}
+            loadDetails={
+              loadDetails &&
+              ((target) => {
+                if (loadingId) return
+                setLoadingId(target.id)
+                void loadDetails(target.original)
+                  .then((detail) => {
+                    setDetails((current) =>
+                      new Map(current).set(target.original, detail)
+                    )
+                    target.toggleExpanded(true)
+                  }, handleServerError)
+                  .finally(() => setLoadingId(undefined))
+              })
+            }
           />
         ),
       },
@@ -250,22 +331,26 @@ export function AnalysisTable(props: AnalysisTableProps) {
             const number = value(data)
             const concurrency =
               metric.key === 'peak' || metric.key === 'average'
-            const title = concurrency
-              ? `${t('Timed attempts')}: ${formatNumber(data.timed_attempts, locale)}`
-              : formatNumber(number, locale)
+            const title =
+              concurrency && number !== undefined
+                ? `${t('Timed attempts')}: ${formatNumber(data.timed_attempts, locale)}`
+                : formatNumber(number, locale)
             return (
               <span title={title}>{formatMetric(metric, number, locale)}</span>
             )
           },
         })),
     ],
-    [compare, locale, metrics, showNames, t]
+    [compare, loadDetails, loadingId, locale, metrics, showNames, t]
   )
   const defaultExpanded =
-    props.rows.length === 1 || props.expandGroups ? true : {}
+    (props.rows.length === 1 && !props.rows[0].has_children) ||
+    props.expandGroups
+      ? true
+      : {}
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Table v8 uses mutable table state.
   const table = useReactTable({
-    data: props.rows,
+    data: tableRows,
     columns,
     state: { rowSelection, expanded: expanded ?? defaultExpanded },
     onExpandedChange: (update) =>
@@ -280,11 +365,16 @@ export function AnalysisTable(props: AnalysisTableProps) {
     getRowId: (item, _, parent) =>
       JSON.stringify([parent?.id, item.channel_id ?? item.name]),
     getSubRows: (item) => item.children,
+    getRowCanExpand: (row) =>
+      row.original.children
+        ? row.original.children.length > 0
+        : Boolean(row.original.has_children && props.loadDetails),
     getCoreRowModel: getCoreRowModel(),
     getExpandedRowModel: getExpandedRowModel(),
     getSortedRowModel: getSortedRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
     autoResetExpanded: false,
+    autoResetPageIndex: false,
     enableSubRowSelection: false,
     enableMultiSort: false,
     initialState: {
@@ -313,12 +403,12 @@ export function AnalysisTable(props: AnalysisTableProps) {
   }
   const marks = useMemo(() => {
     if (!highlight) return
-    const group = comparing ? selected.map((item) => item.original) : props.rows
+    const group = comparing ? selected.map((item) => item.original) : tableRows
     return metricHighlights(group, metrics, comparing)
-  }, [highlight, metrics, comparing, selected, props.rows])
+  }, [highlight, metrics, comparing, selected, tableRows])
   return (
     <>
-      <div className='flex shrink-0 flex-wrap items-end justify-between gap-3'>
+      <div className='flex shrink-0 flex-wrap items-center justify-between gap-3'>
         {props.filters}
         <div
           className='flex flex-wrap items-center gap-x-4 gap-y-2 text-xs'
